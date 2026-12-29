@@ -1,0 +1,11 @@
+/// Native Blood conformance test IPC adapter for the shared OmniBuf conformance-runner.
+Package {
+    name: "omnibuf_conformance"
+    version: "0.1.0"
+    src: "."
+    entry: "omnibuf_conformance.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "omnibuf", source: .Path { path: ".." }, caps: [] }
+    ]
+}

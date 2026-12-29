@@ -1,0 +1,101 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Full Blood CI & Conformance Gate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install tools via mise
+        uses: jdx/mise-action@v5
+        with:
+          install: true
+
+      - name: Install conformance-runner
+        run: |
+          mise use -g go@1.27
+          GOBIN="$HOME/.local/bin" mise exec -- go install github.com/omnibuf/omnibuf-go/cmd/conformance-runner@v0.2.18
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run full CI and conformance suite
+        run: just ci
+
+      - name: Verify consumer blood pkg add from local checkout
+        run: |
+          TMP="$(mktemp -d)"
+          mkdir -p "$TMP/ws"
+          cat > "$TMP/ws/workspace.blood" <<'EOF'
+          Workspace {
+              members: ["consumer", "omnibuf"]
+          }
+          EOF
+          cp -R "$GITHUB_WORKSPACE" "$TMP/ws/omnibuf"
+          rm -f "$TMP/ws/omnibuf/workspace.blood"
+          cd "$TMP/ws"
+          blood new consumer
+          cd consumer
+          blood pkg add --name=omnibuf ../omnibuf
+          cat > main.blood <<'EOF'
+          namespace consumer
+
+          pub fn main() {
+              let enc = omnibuf.Encoder.new()
+              enc.write_uint_field(1u32, 42u64)
+              let wire = enc.view_of()
+              let ok = try {
+                  omnibuf.validate_message(wire, omnibuf.DecodeOptions.standard())?
+                  true
+              } catch {
+                  _ => false
+              }
+              assert ok
+          }
+          EOF
+          blood check
+          blood run
+
+  release:
+    name: Publish GitHub Release
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          NOTES="$(cat <<EOF
+          ## Install with Blood Package Manager
+
+          \`\`\`bash
+          blood pkg add --name=omnibuf --tag=${TAG} https://github.com/omnibuf/omnibuf-blood.git
+          \`\`\`
+
+          - Zero dependencies, zero FFI, \`caps: []\`
+          - Tested with Blood \`0.0.26\`
+          EOF
+          )"
+          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes "$NOTES" -R "${{ github.repository }}"
+          else
+            gh release create "$TAG" --title "$TAG" --notes "$NOTES" -R "${{ github.repository }}"
+          fi

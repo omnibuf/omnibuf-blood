@@ -1,0 +1,179 @@
+/// Core types, limits, error taxonomy, and shared decode budget for OmniBuf v1.
+namespace omnibuf
+
+// ============================================================================
+// Wire Type Constants (OmniBuf v1 Spec)
+// ============================================================================
+
+pub const WIRE_UINT: u8 = 0u8
+pub const WIRE_SINT: u8 = 1u8
+pub const WIRE_BOOL_FALSE: u8 = 2u8
+pub const WIRE_BOOL_TRUE: u8 = 3u8
+pub const WIRE_FIXED32: u8 = 4u8
+pub const WIRE_FIXED64: u8 = 5u8
+pub const WIRE_SFIXED32: u8 = 6u8
+pub const WIRE_SFIXED64: u8 = 7u8
+pub const WIRE_FLOAT32: u8 = 8u8
+pub const WIRE_FLOAT64: u8 = 9u8
+pub const WIRE_STRING: u8 = 10u8
+pub const WIRE_BYTES: u8 = 11u8
+pub const WIRE_SUBMSG: u8 = 12u8
+pub const WIRE_ARRAY: u8 = 13u8
+pub const WIRE_MAP: u8 = 14u8
+pub const WIRE_EXTENDED: u8 = 15u8
+
+pub const MAX_FIELD_NUMBER: u32 = 536_870_911u32
+pub const MAX_NESTING_DEPTH: u64 = 32u64
+pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 67_108_864u64
+pub const DEFAULT_MAX_ELEMENTS: u64 = 1_048_576u64
+pub const DEFAULT_MAX_ALLOC_BYTES: u64 = 67_108_864u64
+pub const MAX_INITIAL_RESERVE: u64 = 4096u64
+
+// ============================================================================
+// Error Taxonomy
+// ============================================================================
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Error {
+    Truncated
+    InvalidTag
+    InvalidWireType
+    InvalidFieldNumber
+    InvalidUtf8
+    WireTypeMismatch
+    DepthLimitExceeded
+    MessageTooLarge
+    ElementLimitExceeded
+    AllocLimitExceeded
+    IntegerOverflow
+    InvalidMapKeyType
+    InvalidSchemaMeta
+    NonFiniteFloat
+    FieldNotFound
+}
+
+pub fn Error.name(e: Error) -> str {
+    match e {
+        .Truncated => "Truncated",
+        .InvalidTag => "InvalidTag",
+        .InvalidWireType => "InvalidWireType",
+        .InvalidFieldNumber => "InvalidFieldNumber",
+        .InvalidUtf8 => "InvalidUtf8",
+        .WireTypeMismatch => "WireTypeMismatch",
+        .DepthLimitExceeded => "DepthLimitExceeded",
+        .MessageTooLarge => "MessageTooLarge",
+        .ElementLimitExceeded => "ElementLimitExceeded",
+        .AllocLimitExceeded => "AllocLimitExceeded",
+        .IntegerOverflow => "IntegerOverflow",
+        .InvalidMapKeyType => "InvalidMapKeyType",
+        .InvalidSchemaMeta => "InvalidSchemaMeta",
+        .NonFiniteFloat => "NonFiniteFloat",
+        .FieldNotFound => "FieldNotFound",
+    }
+}
+
+// ============================================================================
+// Options & Shared Decode Budget
+// ============================================================================
+
+@derive(Copy, std.Eq, std.Show)
+pub struct DecodeOptions {
+    pub max_message_bytes: u64 = DEFAULT_MAX_MESSAGE_BYTES
+    pub max_depth: u64 = MAX_NESTING_DEPTH
+    pub max_elements: u64 = DEFAULT_MAX_ELEMENTS
+    pub max_alloc_bytes: u64 = DEFAULT_MAX_ALLOC_BYTES
+}
+
+@inline(always)
+pub fn DecodeOptions.standard() -> DecodeOptions {
+    DecodeOptions {}
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct EncodeOptions {
+    pub deterministic: bool = true
+    pub self_describing: bool = false
+    pub max_depth: u64 = MAX_NESTING_DEPTH
+}
+
+@inline(always)
+pub fn EncodeOptions.standard() -> EncodeOptions {
+    EncodeOptions {}
+}
+
+/// Mutable decode budget shared across top-level messages, nested submessages,
+/// arrays, maps, and unknown-field validation to prevent amplification attacks.
+@derive(Copy, std.Eq, std.Show)
+pub struct DecodeBudget {
+    pub max_depth: u64
+    pub remaining_elements: u64
+    pub remaining_alloc_bytes: u64
+}
+
+@inline(always)
+pub fn DecodeBudget.from_options(opts: DecodeOptions) -> DecodeBudget {
+    DecodeBudget {
+        max_depth: opts.max_depth,
+        remaining_elements: opts.max_elements,
+        remaining_alloc_bytes: opts.max_alloc_bytes,
+    }
+}
+
+@inline(always)
+pub fn DecodeBudget.charge_elements(mut b: DecodeBudget, count: u64) fails { Error } {
+    if count > b.remaining_elements {
+        fail Error.ElementLimitExceeded
+    }
+    b.remaining_elements -= count
+}
+
+@inline(always)
+pub fn DecodeBudget.charge_alloc(mut b: DecodeBudget, bytes: u64) fails { Error } {
+    if bytes > b.remaining_alloc_bytes {
+        fail Error.AllocLimitExceeded
+    }
+    b.remaining_alloc_bytes -= bytes
+}
+
+@inline(always)
+pub fn DecodeBudget.check_depth(b: DecodeBudget, depth: u64) fails { Error } {
+    if depth > b.max_depth {
+        fail Error.DepthLimitExceeded
+    }
+}
+
+@inline(always)
+pub fn bounded_reserve(count: u64) -> u64 {
+    if count > MAX_INITIAL_RESERVE { MAX_INITIAL_RESERVE } else { count }
+}
+
+// ============================================================================
+// Field #0 Inline Schema Metadata (Self-Describing Messages)
+// ============================================================================
+
+@derive(std.Eq)
+pub struct SchemaMeta {
+    pub type_name: str = ""
+    pub fields: Map<u32, str> = Map.new<u32, str>()
+    pub submsgs: Map<u32, Box<SchemaMeta>> = Map.new<u32, Box<SchemaMeta>>()
+}
+
+pub fn SchemaMeta.empty() -> SchemaMeta {
+    SchemaMeta {}
+}
+
+pub fn SchemaMeta.with_name(name: str) -> SchemaMeta {
+    SchemaMeta {
+        type_name: name.clone(),
+        fields: Map.new<u32, str>(),
+        submsgs: Map.new<u32, Box<SchemaMeta>>(),
+    }
+}
+
+pub fn SchemaMeta.add_field(mut m: SchemaMeta, id: u32, name: str) {
+    m.fields.insert(id, name.clone())
+}
+
+pub fn SchemaMeta.add_submsg(mut m: SchemaMeta, id: u32, move sub: SchemaMeta) {
+    m.submsgs.insert(id, Box.new<SchemaMeta>(move sub))
+}

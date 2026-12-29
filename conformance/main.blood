@@ -1,0 +1,1036 @@
+/// Native Blood OmniBuf conformance test adapter (`conformance-blood`).
+/// Communicates with `conformance-runner` over 4-byte little-endian length-prefixed
+/// stdin/stdout OmniBuf frames, implementing Tier 3 (`TIER_ANNOTATED_STRUCT`)
+/// and Tier 4 (`TIER_BLIND`).
+namespace omnibuf_conformance
+
+priv const MAX_FRAME_BYTES: u64 = 16_777_216u64
+priv const WIRE_FORMAT_JSON: u32 = 2u32
+
+priv const TIER_PLUGIN: u32 = 1u32
+priv const TIER_PROTOBUF_TYPES: u32 = 2u32
+priv const TIER_ANNOTATED_STRUCT: u32 = 3u32
+priv const TIER_BLIND: u32 = 4u32
+
+// ============================================================================
+// IPC Framing Messages
+// ============================================================================
+
+priv struct ConformanceRequest {
+    test_name: str = ""
+    message_type: str = ""
+    tier: u32 = 0u32
+    requested_output_format: u32 = 0u32
+    omnibuf_payload: Vec<u8> = Vec.new<u8>()
+    json_payload: str = ""
+    self_describing: bool = false
+    test_opaque_splice: bool = false
+    test_opaque_splice_shrink: bool = false
+}
+
+priv struct ConformanceResponse {
+    parse_error: str = ""
+    serialize_error: str = ""
+    runtime_error: str = ""
+    skipped: str = ""
+    omnibuf_payload: Vec<u8> = Vec.new<u8>()
+    json_payload: str = ""
+}
+
+priv fn decode_request(data: [u8]) -> ConformanceRequest fails { omnibuf.Error } {
+    let req = ConformanceRequest {}
+    let dec = omnibuf.Decoder.new(data, omnibuf.DecodeOptions.standard())?
+    while dec.next_tag(data)? is .Some(tag) {
+        match tag.field_num {
+            1u32 if tag.wire_type == omnibuf.WIRE_STRING => req.test_name = dec.read_string(data, tag.wire_type)?,
+            2u32 if tag.wire_type == omnibuf.WIRE_STRING => req.message_type = dec.read_string(data, tag.wire_type)?,
+            3u32 if tag.wire_type == omnibuf.WIRE_UINT => req.tier = dec.read_u32(data, tag.wire_type)?,
+            4u32 if tag.wire_type == omnibuf.WIRE_UINT => req.requested_output_format = dec.read_u32(data, tag.wire_type)?,
+            5u32 if tag.wire_type == omnibuf.WIRE_BYTES => req.omnibuf_payload = dec.read_bytes(data, tag.wire_type)?,
+            6u32 if tag.wire_type == omnibuf.WIRE_STRING => req.json_payload = dec.read_string(data, tag.wire_type)?,
+            7u32 if tag.wire_type == omnibuf.WIRE_BOOL_FALSE || tag.wire_type == omnibuf.WIRE_BOOL_TRUE => req.self_describing = dec.read_bool(tag.wire_type)?,
+            8u32 if tag.wire_type == omnibuf.WIRE_BOOL_FALSE || tag.wire_type == omnibuf.WIRE_BOOL_TRUE => req.test_opaque_splice = dec.read_bool(tag.wire_type)?,
+            9u32 if tag.wire_type == omnibuf.WIRE_BOOL_FALSE || tag.wire_type == omnibuf.WIRE_BOOL_TRUE => req.test_opaque_splice_shrink = dec.read_bool(tag.wire_type)?,
+            _ => dec.skip_field(data, tag)?,
+        }
+    }
+    req
+}
+
+priv fn encode_response(resp: ConformanceResponse, mut enc: omnibuf.Encoder) {
+    enc.clear()
+    let pe: [u8] = resp.parse_error
+    if pe.len() > 0u64 { enc.write_string_field(1u32, resp.parse_error) }
+    let se: [u8] = resp.serialize_error
+    if se.len() > 0u64 { enc.write_string_field(2u32, resp.serialize_error) }
+    let re: [u8] = resp.runtime_error
+    if re.len() > 0u64 { enc.write_string_field(3u32, resp.runtime_error) }
+    let sk: [u8] = resp.skipped
+    if sk.len() > 0u64 { enc.write_string_field(4u32, resp.skipped) }
+    if resp.omnibuf_payload.len() > 0u64 { enc.write_bytes_field(5u32, resp.omnibuf_payload.view_of()) }
+    let jp: [u8] = resp.json_payload
+    if jp.len() > 0u64 { enc.write_string_field(6u32, resp.json_payload) }
+}
+
+// ============================================================================
+// Helper: Deterministic Sorted String-Uint64 Map Encoder
+// ============================================================================
+
+priv fn write_sorted_str_u64_map(mut enc: omnibuf.Encoder, field_num: u32, m: Map<str, u64>) fails { omnibuf.Error } {
+    if m.len() == 0u64 { return }
+    let keys = Vec.with_capacity<str>(m.len())
+    m.for_each(|k, _v| { keys.push(k.clone()) })
+    std.slice.sort_by<str>(mut keys.view_of_mut(), |a, b| {
+        let ab: [u8] = a
+        let bb: [u8] = b
+        std.bytes.cmp(ab, bb)
+    })
+    let mark = enc.begin_map_field(field_num, omnibuf.WIRE_STRING, omnibuf.WIRE_UINT, keys.len())?
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k: str = keys[i]
+        enc.write_string_payload(k)
+        if m.get_view(k) is .Some(v) {
+            enc.write_varint(v)
+        } else {
+            enc.write_varint(0u64)
+        }
+        i += 1u64
+    }
+    enc.end_container(mark)
+}
+
+// ============================================================================
+// Tier 3 Message 1: TestAllTypes + AllTypesSubMsg
+// ============================================================================
+
+priv struct AllTypesSubMsg {
+    id: u32 = 0u32
+    label: str = ""
+    flag: bool = false
+    score: i64 = 0i64
+}
+
+priv fn submsg_schema_meta() -> omnibuf.SchemaMeta {
+    let m = omnibuf.SchemaMeta.with_name("AllTypesSubMsg")
+    m.add_field(1u32, "id")
+    m.add_field(2u32, "label")
+    m.add_field(3u32, "flag")
+    m.add_field(4u32, "score")
+    m
+}
+
+priv fn submsg_encode(msg: AllTypesSubMsg, mut enc: omnibuf.Encoder) {
+    if msg.id != 0u32 { enc.write_uint_field(1u32, msg.id.to_u64()) }
+    let lb: [u8] = msg.label
+    if lb.len() > 0u64 { enc.write_string_field(2u32, msg.label) }
+    if msg.flag { enc.write_bool_field(3u32, true) }
+    if msg.score != 0i64 { enc.write_sint64_field(4u32, msg.score) }
+}
+
+priv fn submsg_merge(mut msg: AllTypesSubMsg, data: [u8], mut dec: omnibuf.Decoder) fails { omnibuf.Error } {
+    while dec.next_tag(data)? is .Some(tag) {
+        match tag.field_num {
+            1u32 if tag.wire_type == omnibuf.WIRE_UINT => msg.id = dec.read_u32(data, tag.wire_type)?,
+            2u32 if tag.wire_type == omnibuf.WIRE_STRING => msg.label = dec.read_string(data, tag.wire_type)?,
+            3u32 if tag.wire_type == omnibuf.WIRE_BOOL_FALSE || tag.wire_type == omnibuf.WIRE_BOOL_TRUE => msg.flag = dec.read_bool(tag.wire_type)?,
+            4u32 if tag.wire_type == omnibuf.WIRE_SINT => msg.score = dec.read_i64(data, tag.wire_type)?,
+            _ => dec.skip_field(data, tag)?,
+        }
+    }
+}
+
+priv struct TestAllTypes {
+    f1_uint32: u32 = 0u32
+    f2_uint64: u64 = 0u64
+    f3_sint32: i32 = 0i32
+    f4_sint64: i64 = 0i64
+    f5_bool: bool = false
+    f6_string: str = ""
+    f7_bytes: Vec<u8> = Vec.new<u8>()
+    f8_sub_msg: Option<AllTypesSubMsg> = .None
+    f9_string_arr: Vec<str> = Vec.new<str>()
+    f10_uint32_arr: Vec<u32> = Vec.new<u32>()
+    f11_sub_msg_arr: Vec<AllTypesSubMsg> = Vec.new<AllTypesSubMsg>()
+    f12_map_str_uint: Map<str, u64> = Map.new<str, u64>()
+    f13_float32: f32 = 0.0f32
+    f14_float64: f64 = 0.0
+    f15_fixed32: u32 = 0u32
+    f16_fixed64: u64 = 0u64
+    f20_overflow_str: str = ""
+}
+
+impl omnibuf.Message for TestAllTypes {
+    fn omnibuf_schema_meta(_msg: TestAllTypes) -> omnibuf.SchemaMeta {
+        let m = omnibuf.SchemaMeta.with_name("TestAllTypes")
+        m.add_field(1u32, "f1_uint32")
+        m.add_field(2u32, "f2_uint64")
+        m.add_field(3u32, "f3_sint32")
+        m.add_field(4u32, "f4_sint64")
+        m.add_field(5u32, "f5_bool")
+        m.add_field(6u32, "f6_string")
+        m.add_field(7u32, "f7_bytes")
+        m.add_field(8u32, "f8_sub_msg")
+        m.add_field(9u32, "f9_string_arr")
+        m.add_field(10u32, "f10_uint32_arr")
+        m.add_field(11u32, "f11_sub_msg_arr")
+        m.add_field(12u32, "f12_map_str_uint")
+        m.add_field(13u32, "f13_float32")
+        m.add_field(14u32, "f14_float64")
+        m.add_field(15u32, "f15_fixed32")
+        m.add_field(16u32, "f16_fixed64")
+        m.add_field(20u32, "f20_overflow_str")
+        m.add_submsg(8u32, move submsg_schema_meta())
+        m.add_submsg(11u32, move submsg_schema_meta())
+        m
+    }
+
+    fn omnibuf_reset(mut msg: TestAllTypes) {
+        msg.f1_uint32 = 0u32
+        msg.f2_uint64 = 0u64
+        msg.f3_sint32 = 0i32
+        msg.f4_sint64 = 0i64
+        msg.f5_bool = false
+        msg.f6_string = ""
+        msg.f7_bytes.clear()
+        msg.f8_sub_msg = .None
+        msg.f9_string_arr.clear()
+        msg.f10_uint32_arr.clear()
+        msg.f11_sub_msg_arr.clear()
+        msg.f12_map_str_uint = Map.new<str, u64>()
+        msg.f13_float32 = 0.0f32
+        msg.f14_float64 = 0.0
+        msg.f15_fixed32 = 0u32
+        msg.f16_fixed64 = 0u64
+        msg.f20_overflow_str = ""
+    }
+
+    fn omnibuf_encode_into(msg: TestAllTypes, mut enc: omnibuf.Encoder) fails { omnibuf.Error } {
+        if msg.f1_uint32 != 0u32 { enc.write_uint_field(1u32, msg.f1_uint32.to_u64()) }
+        if msg.f2_uint64 != 0u64 { enc.write_uint_field(2u32, msg.f2_uint64) }
+        if msg.f3_sint32 != 0i32 { enc.write_sint32_field(3u32, msg.f3_sint32) }
+        if msg.f4_sint64 != 0i64 { enc.write_sint64_field(4u32, msg.f4_sint64) }
+        if msg.f5_bool { enc.write_bool_field(5u32, true) }
+        let s6: [u8] = msg.f6_string
+        if s6.len() > 0u64 { enc.write_string_field(6u32, msg.f6_string) }
+        if msg.f7_bytes.len() > 0u64 { enc.write_bytes_field(7u32, msg.f7_bytes.view_of()) }
+        if msg.f8_sub_msg is .Some(sub) {
+            let m = enc.begin_submsg_field(8u32)?
+            submsg_encode(sub, mut enc)
+            enc.end_container(m)
+        }
+        if msg.f9_string_arr.len() > 0u64 { enc.write_string_array_field(9u32, msg.f9_string_arr.view_of())? }
+        if msg.f10_uint32_arr.len() > 0u64 { enc.write_uint32_array_field(10u32, msg.f10_uint32_arr.view_of())? }
+        if msg.f11_sub_msg_arr.len() > 0u64 {
+            let mark = enc.begin_array_field(11u32, omnibuf.WIRE_SUBMSG, msg.f11_sub_msg_arr.len())?
+            let i: u64 = 0u64
+            while i < msg.f11_sub_msg_arr.len() {
+                let em = enc.begin_container()?
+                submsg_encode(msg.f11_sub_msg_arr[i], mut enc)
+                enc.end_container(em)
+                i += 1u64
+            }
+            enc.end_container(mark)
+        }
+        write_sorted_str_u64_map(mut enc, 12u32, msg.f12_map_str_uint)?
+        if msg.f13_float32.to_bits() != 0u32 { enc.write_float32_field(13u32, msg.f13_float32) }
+        if msg.f14_float64.to_bits() != 0u64 { enc.write_float64_field(14u32, msg.f14_float64) }
+        if msg.f15_fixed32 != 0u32 { enc.write_fixed32_field(15u32, msg.f15_fixed32) }
+        if msg.f16_fixed64 != 0u64 { enc.write_fixed64_field(16u32, msg.f16_fixed64) }
+        let s20: [u8] = msg.f20_overflow_str
+        if s20.len() > 0u64 { enc.write_string_field(20u32, msg.f20_overflow_str) }
+    }
+
+    fn omnibuf_decode_into(mut msg: TestAllTypes, data: [u8], mut dec: omnibuf.Decoder) fails { omnibuf.Error } {
+        while dec.next_tag(data)? is .Some(tag) {
+            match tag.field_num {
+                1u32 if tag.wire_type == omnibuf.WIRE_UINT => msg.f1_uint32 = dec.read_u32(data, tag.wire_type)?,
+                2u32 if tag.wire_type == omnibuf.WIRE_UINT => msg.f2_uint64 = dec.read_u64(data, tag.wire_type)?,
+                3u32 if tag.wire_type == omnibuf.WIRE_SINT => msg.f3_sint32 = dec.read_i32(data, tag.wire_type)?,
+                4u32 if tag.wire_type == omnibuf.WIRE_SINT => msg.f4_sint64 = dec.read_i64(data, tag.wire_type)?,
+                5u32 if tag.wire_type == omnibuf.WIRE_BOOL_FALSE || tag.wire_type == omnibuf.WIRE_BOOL_TRUE => msg.f5_bool = dec.read_bool(tag.wire_type)?,
+                6u32 if tag.wire_type == omnibuf.WIRE_STRING => msg.f6_string = dec.read_string(data, tag.wire_type)?,
+                7u32 if tag.wire_type == omnibuf.WIRE_BYTES => msg.f7_bytes = dec.read_bytes(data, tag.wire_type)?,
+                8u32 if tag.wire_type == omnibuf.WIRE_SUBMSG => {
+                    let sub_slice = dec.read_submsg_slice(data, tag.wire_type)?
+                    let child = dec.child()?
+                    let cur: AllTypesSubMsg = match msg.f8_sub_msg {
+                        .Some(existing) => AllTypesSubMsg { id: existing.id, label: existing.label.clone(), flag: existing.flag, score: existing.score },
+                        .None => AllTypesSubMsg {},
+                    }
+                    submsg_merge(mut cur, sub_slice, mut child)?
+                    dec.absorb(child)
+                    msg.f8_sub_msg = .Some(move cur)
+                },
+                9u32 if tag.wire_type == omnibuf.WIRE_ARRAY => dec.read_string_array(data, tag.wire_type, mut msg.f9_string_arr)?,
+                10u32 if tag.wire_type == omnibuf.WIRE_ARRAY => dec.read_u32_array(data, tag.wire_type, mut msg.f10_uint32_arr)?,
+                11u32 if tag.wire_type == omnibuf.WIRE_ARRAY => {
+                    let hdr = dec.read_array_header(data, tag.wire_type, omnibuf.WIRE_SUBMSG)?
+                    let i: u64 = 0u64
+                    while i < hdr.count {
+                        let slen: u64 = omnibuf.read_varint(data[0u64..hdr.end], mut dec.pos)?
+                        if slen > hdr.end - dec.pos { fail omnibuf.Error.Truncated }
+                        let elem_slice = data[dec.pos..dec.pos + slen]
+                        dec.pos += slen
+                        let child = dec.child()?
+                        let elem = AllTypesSubMsg {}
+                        submsg_merge(mut elem, elem_slice, mut child)?
+                        dec.absorb(child)
+                        msg.f11_sub_msg_arr.push(move elem)
+                        i += 1u64
+                    }
+                    if dec.pos != hdr.end { fail omnibuf.Error.Truncated }
+                },
+                12u32 if tag.wire_type == omnibuf.WIRE_MAP => dec.read_string_u64_map(data, tag.wire_type, mut msg.f12_map_str_uint)?,
+                13u32 if tag.wire_type == omnibuf.WIRE_FLOAT32 => msg.f13_float32 = dec.read_f32(data, tag.wire_type)?,
+                14u32 if tag.wire_type == omnibuf.WIRE_FLOAT64 => msg.f14_float64 = dec.read_f64(data, tag.wire_type)?,
+                15u32 if tag.wire_type == omnibuf.WIRE_FIXED32 => msg.f15_fixed32 = dec.read_fixed32(data, tag.wire_type)?,
+                16u32 if tag.wire_type == omnibuf.WIRE_FIXED64 => msg.f16_fixed64 = dec.read_fixed64(data, tag.wire_type)?,
+                20u32 if tag.wire_type == omnibuf.WIRE_STRING => msg.f20_overflow_str = dec.read_string(data, tag.wire_type)?,
+                _ => dec.skip_field(data, tag)?,
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Tier 3 Message 2: PeerUpdate + Location + Neighbor
+// ============================================================================
+
+priv struct Location {
+    r#region: str = ""
+    datacenter: str = ""
+    city: str = ""
+    rack: u32 = 0u32
+    latitude: f32 = 0.0f32
+    longitude: f32 = 0.0f32
+}
+
+priv fn location_schema_meta() -> omnibuf.SchemaMeta {
+    let m = omnibuf.SchemaMeta.with_name("Location")
+    m.add_field(1u32, "region")
+    m.add_field(2u32, "datacenter")
+    m.add_field(3u32, "city")
+    m.add_field(4u32, "rack")
+    m.add_field(5u32, "latitude")
+    m.add_field(6u32, "longitude")
+    m
+}
+
+priv fn location_is_empty(loc: Location) -> bool {
+    let r: [u8] = loc.r#region
+    let d: [u8] = loc.datacenter
+    let c: [u8] = loc.city
+    r.len() == 0u64 && d.len() == 0u64 && c.len() == 0u64 && loc.rack == 0u32 && loc.latitude.to_bits() == 0u32 && loc.longitude.to_bits() == 0u32
+}
+
+priv fn location_encode(loc: Location, mut enc: omnibuf.Encoder) {
+    let r: [u8] = loc.r#region
+    if r.len() > 0u64 { enc.write_string_field(1u32, loc.r#region) }
+    let d: [u8] = loc.datacenter
+    if d.len() > 0u64 { enc.write_string_field(2u32, loc.datacenter) }
+    let c: [u8] = loc.city
+    if c.len() > 0u64 { enc.write_string_field(3u32, loc.city) }
+    if loc.rack != 0u32 { enc.write_uint_field(4u32, loc.rack.to_u64()) }
+    if loc.latitude.to_bits() != 0u32 { enc.write_float32_field(5u32, loc.latitude) }
+    if loc.longitude.to_bits() != 0u32 { enc.write_float32_field(6u32, loc.longitude) }
+}
+
+priv fn location_merge(mut loc: Location, data: [u8], mut dec: omnibuf.Decoder) fails { omnibuf.Error } {
+    while dec.next_tag(data)? is .Some(tag) {
+        match tag.field_num {
+            1u32 if tag.wire_type == omnibuf.WIRE_STRING => loc.r#region = dec.read_string(data, tag.wire_type)?,
+            2u32 if tag.wire_type == omnibuf.WIRE_STRING => loc.datacenter = dec.read_string(data, tag.wire_type)?,
+            3u32 if tag.wire_type == omnibuf.WIRE_STRING => loc.city = dec.read_string(data, tag.wire_type)?,
+            4u32 if tag.wire_type == omnibuf.WIRE_UINT => loc.rack = dec.read_u32(data, tag.wire_type)?,
+            5u32 if tag.wire_type == omnibuf.WIRE_FLOAT32 => loc.latitude = dec.read_f32(data, tag.wire_type)?,
+            6u32 if tag.wire_type == omnibuf.WIRE_FLOAT32 => loc.longitude = dec.read_f32(data, tag.wire_type)?,
+            _ => dec.skip_field(data, tag)?,
+        }
+    }
+}
+
+priv struct Neighbor {
+    peer_asn: u32 = 0u32
+    router: str = ""
+    latency_us: u32 = 0u32
+    established: bool = false
+}
+
+priv fn neighbor_schema_meta() -> omnibuf.SchemaMeta {
+    let m = omnibuf.SchemaMeta.with_name("Neighbor")
+    m.add_field(1u32, "peer_asn")
+    m.add_field(2u32, "router")
+    m.add_field(3u32, "latency_us")
+    m.add_field(4u32, "established")
+    m
+}
+
+priv fn neighbor_encode(nb: Neighbor, mut enc: omnibuf.Encoder) {
+    if nb.peer_asn != 0u32 { enc.write_uint_field(1u32, nb.peer_asn.to_u64()) }
+    let r: [u8] = nb.router
+    if r.len() > 0u64 { enc.write_string_field(2u32, nb.router) }
+    if nb.latency_us != 0u32 { enc.write_uint_field(3u32, nb.latency_us.to_u64()) }
+    if nb.established { enc.write_bool_field(4u32, true) }
+}
+
+priv fn neighbor_merge(mut nb: Neighbor, data: [u8], mut dec: omnibuf.Decoder) fails { omnibuf.Error } {
+    while dec.next_tag(data)? is .Some(tag) {
+        match tag.field_num {
+            1u32 if tag.wire_type == omnibuf.WIRE_UINT => nb.peer_asn = dec.read_u32(data, tag.wire_type)?,
+            2u32 if tag.wire_type == omnibuf.WIRE_STRING => nb.router = dec.read_string(data, tag.wire_type)?,
+            3u32 if tag.wire_type == omnibuf.WIRE_UINT => nb.latency_us = dec.read_u32(data, tag.wire_type)?,
+            4u32 if tag.wire_type == omnibuf.WIRE_BOOL_FALSE || tag.wire_type == omnibuf.WIRE_BOOL_TRUE => nb.established = dec.read_bool(tag.wire_type)?,
+            _ => dec.skip_field(data, tag)?,
+        }
+    }
+}
+
+priv struct PeerUpdate {
+    asn: u32 = 0u32
+    router_id: str = ""
+    active: bool = false
+    uptime_sec: u64 = 0u64
+    rssi_dbm: i32 = 0i32
+    cpu_load: f64 = 0.0
+    tags: Vec<str> = Vec.new<str>()
+    prefixes: Vec<u32> = Vec.new<u32>()
+    location: Location = Location {}
+    neighbors: Vec<Neighbor> = Vec.new<Neighbor>()
+    sequence: u64 = 0u64
+}
+
+impl omnibuf.Message for PeerUpdate {
+    fn omnibuf_schema_meta(_msg: PeerUpdate) -> omnibuf.SchemaMeta {
+        let m = omnibuf.SchemaMeta.with_name("PeerUpdate")
+        m.add_field(1u32, "asn")
+        m.add_field(2u32, "router_id")
+        m.add_field(3u32, "active")
+        m.add_field(4u32, "uptime_sec")
+        m.add_field(5u32, "rssi_dbm")
+        m.add_field(6u32, "cpu_load")
+        m.add_field(7u32, "tags")
+        m.add_field(8u32, "prefixes")
+        m.add_field(9u32, "location")
+        m.add_field(10u32, "neighbors")
+        m.add_field(11u32, "sequence")
+        m.add_submsg(9u32, move location_schema_meta())
+        m.add_submsg(10u32, move neighbor_schema_meta())
+        m
+    }
+
+    fn omnibuf_reset(mut msg: PeerUpdate) {
+        msg.asn = 0u32
+        msg.router_id = ""
+        msg.active = false
+        msg.uptime_sec = 0u64
+        msg.rssi_dbm = 0i32
+        msg.cpu_load = 0.0
+        msg.tags.clear()
+        msg.prefixes.clear()
+        msg.location = Location {}
+        msg.neighbors.clear()
+        msg.sequence = 0u64
+    }
+
+    fn omnibuf_encode_into(msg: PeerUpdate, mut enc: omnibuf.Encoder) fails { omnibuf.Error } {
+        if msg.asn != 0u32 { enc.write_uint_field(1u32, msg.asn.to_u64()) }
+        let rid: [u8] = msg.router_id
+        if rid.len() > 0u64 { enc.write_string_field(2u32, msg.router_id) }
+        if msg.active { enc.write_bool_field(3u32, true) }
+        if msg.uptime_sec != 0u64 { enc.write_uint_field(4u32, msg.uptime_sec) }
+        if msg.rssi_dbm != 0i32 { enc.write_sint32_field(5u32, msg.rssi_dbm) }
+        if msg.cpu_load.to_bits() != 0u64 { enc.write_float64_field(6u32, msg.cpu_load) }
+        if msg.tags.len() > 0u64 { enc.write_string_array_field(7u32, msg.tags.view_of())? }
+        if msg.prefixes.len() > 0u64 { enc.write_uint32_array_field(8u32, msg.prefixes.view_of())? }
+        if !location_is_empty(msg.location) {
+            let lm = enc.begin_submsg_field(9u32)?
+            location_encode(msg.location, mut enc)
+            enc.end_container(lm)
+        }
+        if msg.neighbors.len() > 0u64 {
+            let mark = enc.begin_array_field(10u32, omnibuf.WIRE_SUBMSG, msg.neighbors.len())?
+            let i: u64 = 0u64
+            while i < msg.neighbors.len() {
+                let em = enc.begin_container()?
+                neighbor_encode(msg.neighbors[i], mut enc)
+                enc.end_container(em)
+                i += 1u64
+            }
+            enc.end_container(mark)
+        }
+        if msg.sequence != 0u64 { enc.write_uint_field(11u32, msg.sequence) }
+    }
+
+    fn omnibuf_decode_into(mut msg: PeerUpdate, data: [u8], mut dec: omnibuf.Decoder) fails { omnibuf.Error } {
+        while dec.next_tag(data)? is .Some(tag) {
+            match tag.field_num {
+                1u32 if tag.wire_type == omnibuf.WIRE_UINT => msg.asn = dec.read_u32(data, tag.wire_type)?,
+                2u32 if tag.wire_type == omnibuf.WIRE_STRING => msg.router_id = dec.read_string(data, tag.wire_type)?,
+                3u32 if tag.wire_type == omnibuf.WIRE_BOOL_FALSE || tag.wire_type == omnibuf.WIRE_BOOL_TRUE => msg.active = dec.read_bool(tag.wire_type)?,
+                4u32 if tag.wire_type == omnibuf.WIRE_UINT => msg.uptime_sec = dec.read_u64(data, tag.wire_type)?,
+                5u32 if tag.wire_type == omnibuf.WIRE_SINT => msg.rssi_dbm = dec.read_i32(data, tag.wire_type)?,
+                6u32 if tag.wire_type == omnibuf.WIRE_FLOAT64 => msg.cpu_load = dec.read_f64(data, tag.wire_type)?,
+                7u32 if tag.wire_type == omnibuf.WIRE_ARRAY => dec.read_string_array(data, tag.wire_type, mut msg.tags)?,
+                8u32 if tag.wire_type == omnibuf.WIRE_ARRAY => dec.read_u32_array(data, tag.wire_type, mut msg.prefixes)?,
+                9u32 if tag.wire_type == omnibuf.WIRE_SUBMSG => {
+                    let sub_slice = dec.read_submsg_slice(data, tag.wire_type)?
+                    let child = dec.child()?
+                    location_merge(mut msg.location, sub_slice, mut child)?
+                    dec.absorb(child)
+                },
+                10u32 if tag.wire_type == omnibuf.WIRE_ARRAY => {
+                    let hdr = dec.read_array_header(data, tag.wire_type, omnibuf.WIRE_SUBMSG)?
+                    let i: u64 = 0u64
+                    while i < hdr.count {
+                        let slen: u64 = omnibuf.read_varint(data[0u64..hdr.end], mut dec.pos)?
+                        if slen > hdr.end - dec.pos { fail omnibuf.Error.Truncated }
+                        let elem_slice = data[dec.pos..dec.pos + slen]
+                        dec.pos += slen
+                        let child = dec.child()?
+                        let elem = Neighbor {}
+                        neighbor_merge(mut elem, elem_slice, mut child)?
+                        dec.absorb(child)
+                        msg.neighbors.push(move elem)
+                        i += 1u64
+                    }
+                    if dec.pos != hdr.end { fail omnibuf.Error.Truncated }
+                },
+                11u32 if tag.wire_type == omnibuf.WIRE_UINT => msg.sequence = dec.read_u64(data, tag.wire_type)?,
+                _ => dec.skip_field(data, tag)?,
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Tier 3 Message 3: Recursive TreeNode
+// ============================================================================
+
+priv struct TreeNode {
+    id: u32 = 0u32
+    name: str = ""
+    weight: i64 = 0i64
+    primary: Vec<TreeNode> = Vec.new<TreeNode>()
+    children: Vec<TreeNode> = Vec.new<TreeNode>()
+    branches: Vec<TreeNode> = Vec.new<TreeNode>()
+    labels: Map<str, u64> = Map.new<str, u64>()
+}
+
+priv fn tree_encode(msg: TreeNode, mut enc: omnibuf.Encoder) fails { omnibuf.Error } {
+    if msg.id != 0u32 { enc.write_uint_field(1u32, msg.id.to_u64()) }
+    let nb: [u8] = msg.name
+    if nb.len() > 0u64 { enc.write_string_field(2u32, msg.name) }
+    if msg.weight != 0i64 { enc.write_sint64_field(3u32, msg.weight) }
+    if msg.primary.len() > 0u64 {
+        let pm = enc.begin_submsg_field(4u32)?
+        tree_encode(msg.primary[0u64], mut enc)?
+        enc.end_container(pm)
+    }
+    let cmark = enc.begin_array_field(5u32, omnibuf.WIRE_SUBMSG, msg.children.len())?
+    let ci: u64 = 0u64
+    while ci < msg.children.len() {
+        let em = enc.begin_container()?
+        tree_encode(msg.children[ci], mut enc)?
+        enc.end_container(em)
+        ci += 1u64
+    }
+    enc.end_container(cmark)
+    let bmark = enc.begin_array_field(6u32, omnibuf.WIRE_SUBMSG, msg.branches.len())?
+    let bi: u64 = 0u64
+    while bi < msg.branches.len() {
+        let em = enc.begin_container()?
+        tree_encode(msg.branches[bi], mut enc)?
+        enc.end_container(em)
+        bi += 1u64
+    }
+    enc.end_container(bmark)
+    if msg.labels.len() == 0u64 {
+        let lmark = enc.begin_map_field(7u32, omnibuf.WIRE_STRING, omnibuf.WIRE_UINT, 0u64)?
+        enc.end_container(lmark)
+    } else {
+        write_sorted_str_u64_map(mut enc, 7u32, msg.labels)?
+    }
+}
+
+priv fn tree_merge(mut msg: TreeNode, data: [u8], mut dec: omnibuf.Decoder) fails { omnibuf.Error } {
+    while dec.next_tag(data)? is .Some(tag) {
+        match tag.field_num {
+            1u32 if tag.wire_type == omnibuf.WIRE_UINT => msg.id = dec.read_u32(data, tag.wire_type)?,
+            2u32 if tag.wire_type == omnibuf.WIRE_STRING => msg.name = dec.read_string(data, tag.wire_type)?,
+            3u32 if tag.wire_type == omnibuf.WIRE_SINT => msg.weight = dec.read_i64(data, tag.wire_type)?,
+            4u32 if tag.wire_type == omnibuf.WIRE_SUBMSG => {
+                let sub_slice = dec.read_submsg_slice(data, tag.wire_type)?
+                let child = dec.child()?
+                let cur: TreeNode = msg.primary.pop() ?? TreeNode {}
+                tree_merge(mut cur, sub_slice, mut child)?
+                dec.absorb(child)
+                msg.primary.push(move cur)
+            },
+            5u32 if tag.wire_type == omnibuf.WIRE_ARRAY => {
+                let hdr = dec.read_array_header(data, tag.wire_type, omnibuf.WIRE_SUBMSG)?
+                let i: u64 = 0u64
+                while i < hdr.count {
+                    let slen: u64 = omnibuf.read_varint(data[0u64..hdr.end], mut dec.pos)?
+                    if slen > hdr.end - dec.pos { fail omnibuf.Error.Truncated }
+                    let elem_slice = data[dec.pos..dec.pos + slen]
+                    dec.pos += slen
+                    let child = dec.child()?
+                    let elem = TreeNode {}
+                    tree_merge(mut elem, elem_slice, mut child)?
+                    dec.absorb(child)
+                    msg.children.push(move elem)
+                    i += 1u64
+                }
+                if dec.pos != hdr.end { fail omnibuf.Error.Truncated }
+            },
+            6u32 if tag.wire_type == omnibuf.WIRE_ARRAY => {
+                let hdr = dec.read_array_header(data, tag.wire_type, omnibuf.WIRE_SUBMSG)?
+                let i: u64 = 0u64
+                while i < hdr.count {
+                    let slen: u64 = omnibuf.read_varint(data[0u64..hdr.end], mut dec.pos)?
+                    if slen > hdr.end - dec.pos { fail omnibuf.Error.Truncated }
+                    let elem_slice = data[dec.pos..dec.pos + slen]
+                    dec.pos += slen
+                    let child = dec.child()?
+                    let elem = TreeNode {}
+                    tree_merge(mut elem, elem_slice, mut child)?
+                    dec.absorb(child)
+                    msg.branches.push(move elem)
+                    i += 1u64
+                }
+                if dec.pos != hdr.end { fail omnibuf.Error.Truncated }
+            },
+            7u32 if tag.wire_type == omnibuf.WIRE_MAP => dec.read_string_u64_map(data, tag.wire_type, mut msg.labels)?,
+            _ => dec.skip_field(data, tag)?,
+        }
+    }
+}
+
+priv fn tree_schema_meta_for(msg: TreeNode, rem_depth: u64) -> omnibuf.SchemaMeta {
+    let m = omnibuf.SchemaMeta.with_name("TreeNode")
+    m.add_field(1u32, "id")
+    m.add_field(2u32, "name")
+    m.add_field(3u32, "weight")
+    m.add_field(4u32, "primary")
+    m.add_field(5u32, "children")
+    m.add_field(6u32, "branches")
+    m.add_field(7u32, "labels")
+    if rem_depth > 0u64 {
+        if msg.primary.len() > 0u64 {
+            m.add_submsg(4u32, move tree_schema_meta_for(msg.primary[0u64], rem_depth - 1u64))
+        }
+        if msg.children.len() > 0u64 {
+            m.add_submsg(5u32, move tree_schema_meta_for(msg.children[0u64], rem_depth - 1u64))
+        }
+        if msg.branches.len() > 0u64 {
+            m.add_submsg(6u32, move tree_schema_meta_for(msg.branches[0u64], rem_depth - 1u64))
+        }
+    }
+    m
+}
+
+impl omnibuf.Message for TreeNode {
+    fn omnibuf_schema_meta(msg: TreeNode) -> omnibuf.SchemaMeta {
+        // 1 (Field #0) + 14 * 2 (children map + submsg) = 29 <= MAX_NESTING_DEPTH (32)
+        tree_schema_meta_for(msg, 14u64)
+    }
+
+    fn omnibuf_reset(mut msg: TreeNode) {
+        msg.id = 0u32
+        msg.name = ""
+        msg.weight = 0i64
+        msg.primary.clear()
+        msg.children.clear()
+        msg.branches.clear()
+        msg.labels = Map.new<str, u64>()
+    }
+
+    fn omnibuf_encode_into(msg: TreeNode, mut enc: omnibuf.Encoder) fails { omnibuf.Error } {
+        tree_encode(msg, mut enc)?
+    }
+
+    fn omnibuf_decode_into(mut msg: TreeNode, data: [u8], mut dec: omnibuf.Decoder) fails { omnibuf.Error } {
+        tree_merge(mut msg, data, mut dec)?
+    }
+}
+
+// ============================================================================
+// Tier 3 Message 4: NestedCluster -> NestedRack -> NestedServer -> NestedNIC
+// ============================================================================
+
+priv struct NestedNIC {
+    if_index: u32 = 0u32
+    mac: str = ""
+    ips: Vec<u32> = Vec.new<u32>()
+}
+
+priv struct NestedServer {
+    server_id: u32 = 0u32
+    hostname: str = ""
+    nics: Vec<NestedNIC> = Vec.new<NestedNIC>()
+}
+
+priv struct NestedRack {
+    rack_id: u32 = 0u32
+    zone: str = ""
+    servers: Vec<NestedServer> = Vec.new<NestedServer>()
+}
+
+priv struct NestedCluster {
+    cluster_name: str = ""
+    racks: Vec<NestedRack> = Vec.new<NestedRack>()
+    epoch: u64 = 0u64
+}
+
+priv fn nic_encode(msg: NestedNIC, mut enc: omnibuf.Encoder) fails { omnibuf.Error } {
+    if msg.if_index != 0u32 { enc.write_uint_field(1u32, msg.if_index.to_u64()) }
+    let mb: [u8] = msg.mac
+    if mb.len() > 0u64 { enc.write_string_field(2u32, msg.mac) }
+    if msg.ips.len() > 0u64 { enc.write_uint32_array_field(3u32, msg.ips.view_of())? }
+}
+
+priv fn nic_merge(mut msg: NestedNIC, data: [u8], mut dec: omnibuf.Decoder) fails { omnibuf.Error } {
+    while dec.next_tag(data)? is .Some(tag) {
+        match tag.field_num {
+            1u32 if tag.wire_type == omnibuf.WIRE_UINT => msg.if_index = dec.read_u32(data, tag.wire_type)?,
+            2u32 if tag.wire_type == omnibuf.WIRE_STRING => msg.mac = dec.read_string(data, tag.wire_type)?,
+            3u32 if tag.wire_type == omnibuf.WIRE_ARRAY => dec.read_u32_array(data, tag.wire_type, mut msg.ips)?,
+            _ => dec.skip_field(data, tag)?,
+        }
+    }
+}
+
+priv fn server_encode(msg: NestedServer, mut enc: omnibuf.Encoder) fails { omnibuf.Error } {
+    if msg.server_id != 0u32 { enc.write_uint_field(1u32, msg.server_id.to_u64()) }
+    let hb: [u8] = msg.hostname
+    if hb.len() > 0u64 { enc.write_string_field(2u32, msg.hostname) }
+    if msg.nics.len() > 0u64 {
+        let mark = enc.begin_array_field(3u32, omnibuf.WIRE_SUBMSG, msg.nics.len())?
+        let i: u64 = 0u64
+        while i < msg.nics.len() {
+            let em = enc.begin_container()?
+            nic_encode(msg.nics[i], mut enc)?
+            enc.end_container(em)
+            i += 1u64
+        }
+        enc.end_container(mark)
+    }
+}
+
+priv fn server_merge(mut msg: NestedServer, data: [u8], mut dec: omnibuf.Decoder) fails { omnibuf.Error } {
+    while dec.next_tag(data)? is .Some(tag) {
+        match tag.field_num {
+            1u32 if tag.wire_type == omnibuf.WIRE_UINT => msg.server_id = dec.read_u32(data, tag.wire_type)?,
+            2u32 if tag.wire_type == omnibuf.WIRE_STRING => msg.hostname = dec.read_string(data, tag.wire_type)?,
+            3u32 if tag.wire_type == omnibuf.WIRE_ARRAY => {
+                let hdr = dec.read_array_header(data, tag.wire_type, omnibuf.WIRE_SUBMSG)?
+                let i: u64 = 0u64
+                while i < hdr.count {
+                    let slen: u64 = omnibuf.read_varint(data[0u64..hdr.end], mut dec.pos)?
+                    if slen > hdr.end - dec.pos { fail omnibuf.Error.Truncated }
+                    let elem_slice = data[dec.pos..dec.pos + slen]
+                    dec.pos += slen
+                    let child = dec.child()?
+                    let elem = NestedNIC {}
+                    nic_merge(mut elem, elem_slice, mut child)?
+                    dec.absorb(child)
+                    msg.nics.push(move elem)
+                    i += 1u64
+                }
+                if dec.pos != hdr.end { fail omnibuf.Error.Truncated }
+            },
+            _ => dec.skip_field(data, tag)?,
+        }
+    }
+}
+
+priv fn rack_encode(msg: NestedRack, mut enc: omnibuf.Encoder) fails { omnibuf.Error } {
+    if msg.rack_id != 0u32 { enc.write_uint_field(1u32, msg.rack_id.to_u64()) }
+    let zb: [u8] = msg.zone
+    if zb.len() > 0u64 { enc.write_string_field(2u32, msg.zone) }
+    if msg.servers.len() > 0u64 {
+        let mark = enc.begin_array_field(3u32, omnibuf.WIRE_SUBMSG, msg.servers.len())?
+        let i: u64 = 0u64
+        while i < msg.servers.len() {
+            let em = enc.begin_container()?
+            server_encode(msg.servers[i], mut enc)?
+            enc.end_container(em)
+            i += 1u64
+        }
+        enc.end_container(mark)
+    }
+}
+
+priv fn rack_merge(mut msg: NestedRack, data: [u8], mut dec: omnibuf.Decoder) fails { omnibuf.Error } {
+    while dec.next_tag(data)? is .Some(tag) {
+        match tag.field_num {
+            1u32 if tag.wire_type == omnibuf.WIRE_UINT => msg.rack_id = dec.read_u32(data, tag.wire_type)?,
+            2u32 if tag.wire_type == omnibuf.WIRE_STRING => msg.zone = dec.read_string(data, tag.wire_type)?,
+            3u32 if tag.wire_type == omnibuf.WIRE_ARRAY => {
+                let hdr = dec.read_array_header(data, tag.wire_type, omnibuf.WIRE_SUBMSG)?
+                let i: u64 = 0u64
+                while i < hdr.count {
+                    let slen: u64 = omnibuf.read_varint(data[0u64..hdr.end], mut dec.pos)?
+                    if slen > hdr.end - dec.pos { fail omnibuf.Error.Truncated }
+                    let elem_slice = data[dec.pos..dec.pos + slen]
+                    dec.pos += slen
+                    let child = dec.child()?
+                    let elem = NestedServer {}
+                    server_merge(mut elem, elem_slice, mut child)?
+                    dec.absorb(child)
+                    msg.servers.push(move elem)
+                    i += 1u64
+                }
+                if dec.pos != hdr.end { fail omnibuf.Error.Truncated }
+            },
+            _ => dec.skip_field(data, tag)?,
+        }
+    }
+}
+
+impl omnibuf.Message for NestedCluster {
+    fn omnibuf_schema_meta(_msg: NestedCluster) -> omnibuf.SchemaMeta {
+        let nic = omnibuf.SchemaMeta.with_name("NestedNIC")
+        nic.add_field(1u32, "if_index")
+        nic.add_field(2u32, "mac")
+        nic.add_field(3u32, "ips")
+
+        let srv = omnibuf.SchemaMeta.with_name("NestedServer")
+        srv.add_field(1u32, "server_id")
+        srv.add_field(2u32, "hostname")
+        srv.add_field(3u32, "nics")
+        srv.add_submsg(3u32, move nic)
+
+        let rk = omnibuf.SchemaMeta.with_name("NestedRack")
+        rk.add_field(1u32, "rack_id")
+        rk.add_field(2u32, "zone")
+        rk.add_field(3u32, "servers")
+        rk.add_submsg(3u32, move srv)
+
+        let cl = omnibuf.SchemaMeta.with_name("NestedCluster")
+        cl.add_field(1u32, "cluster_name")
+        cl.add_field(2u32, "racks")
+        cl.add_field(3u32, "epoch")
+        cl.add_submsg(2u32, move rk)
+        cl
+    }
+
+    fn omnibuf_reset(mut msg: NestedCluster) {
+        msg.cluster_name = ""
+        msg.racks.clear()
+        msg.epoch = 0u64
+    }
+
+    fn omnibuf_encode_into(msg: NestedCluster, mut enc: omnibuf.Encoder) fails { omnibuf.Error } {
+        let cb: [u8] = msg.cluster_name
+        if cb.len() > 0u64 { enc.write_string_field(1u32, msg.cluster_name) }
+        if msg.racks.len() > 0u64 {
+            let mark = enc.begin_array_field(2u32, omnibuf.WIRE_SUBMSG, msg.racks.len())?
+            let i: u64 = 0u64
+            while i < msg.racks.len() {
+                let em = enc.begin_container()?
+                rack_encode(msg.racks[i], mut enc)?
+                enc.end_container(em)
+                i += 1u64
+            }
+            enc.end_container(mark)
+        }
+        if msg.epoch != 0u64 { enc.write_uint_field(3u32, msg.epoch) }
+    }
+
+    fn omnibuf_decode_into(mut msg: NestedCluster, data: [u8], mut dec: omnibuf.Decoder) fails { omnibuf.Error } {
+        while dec.next_tag(data)? is .Some(tag) {
+            match tag.field_num {
+                1u32 if tag.wire_type == omnibuf.WIRE_STRING => msg.cluster_name = dec.read_string(data, tag.wire_type)?,
+                2u32 if tag.wire_type == omnibuf.WIRE_ARRAY => {
+                    let hdr = dec.read_array_header(data, tag.wire_type, omnibuf.WIRE_SUBMSG)?
+                    let i: u64 = 0u64
+                    while i < hdr.count {
+                        let slen: u64 = omnibuf.read_varint(data[0u64..hdr.end], mut dec.pos)?
+                        if slen > hdr.end - dec.pos { fail omnibuf.Error.Truncated }
+                        let elem_slice = data[dec.pos..dec.pos + slen]
+                        dec.pos += slen
+                        let child = dec.child()?
+                        let elem = NestedRack {}
+                        rack_merge(mut elem, elem_slice, mut child)?
+                        dec.absorb(child)
+                        msg.racks.push(move elem)
+                        i += 1u64
+                    }
+                    if dec.pos != hdr.end { fail omnibuf.Error.Truncated }
+                },
+                3u32 if tag.wire_type == omnibuf.WIRE_UINT => msg.epoch = dec.read_u64(data, tag.wire_type)?,
+                _ => dec.skip_field(data, tag)?,
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Request Dispatcher
+// ============================================================================
+
+priv fn handle_request(req: ConformanceRequest) -> ConformanceResponse {
+    match req.tier {
+        TIER_BLIND => handle_blind(req),
+        TIER_ANNOTATED_STRUCT => handle_struct(req),
+        TIER_PLUGIN => ConformanceResponse { skipped: "plugin tier not applicable to pure-Blood runtime" },
+        TIER_PROTOBUF_TYPES => ConformanceResponse { skipped: "protobuf types tier not applicable to pure-Blood runtime" },
+        _ => ConformanceResponse { runtime_error: "unsupported tier" },
+    }
+}
+
+priv fn handle_blind(req: ConformanceRequest) -> ConformanceResponse {
+    if req.requested_output_format == WIRE_FORMAT_JSON {
+        return try {
+            let js = omnibuf.decode_blind_json(req.omnibuf_payload.view_of())?
+            ConformanceResponse { json_payload: js }
+        } catch {
+            omnibuf.Error.NonFiniteFloat => ConformanceResponse { json_payload: "{}" },
+            e => ConformanceResponse { parse_error: e.name() },
+        }
+    }
+    try {
+        let _ = omnibuf.decode_blind(req.omnibuf_payload.view_of())?
+        ConformanceResponse {}
+    } catch {
+        e => ConformanceResponse { parse_error: e.name() },
+    }
+}
+
+priv fn roundtrip_struct<T: omnibuf.Message>(mut msg: T, payload: [u8], opts: omnibuf.EncodeOptions) -> ConformanceResponse {
+    let parse_err: Option<omnibuf.Error> = try {
+        omnibuf.unmarshal_into<T>(mut msg, payload)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if parse_err is .Some(e) {
+        return ConformanceResponse { parse_error: e.name() }
+    }
+    try {
+        let out = omnibuf.marshal_with_options<T>(msg, opts)?
+        ConformanceResponse { omnibuf_payload: move out }
+    } catch {
+        e => ConformanceResponse { serialize_error: e.name() },
+    }
+}
+
+priv fn handle_struct(req: ConformanceRequest) -> ConformanceResponse {
+    let opts = omnibuf.EncodeOptions {
+        deterministic: true,
+        self_describing: req.self_describing,
+        max_depth: omnibuf.MAX_NESTING_DEPTH,
+    }
+    let payload = req.omnibuf_payload.view_of()
+
+    if req.message_type == "omnibuf.bench.PeerUpdate" {
+        let tags = Vec.new<str>()
+        tags.push("stale-tag")
+        let prefixes = Vec.new<u32>()
+        prefixes.push(999u32)
+        let neighbors = Vec.new<Neighbor>()
+        neighbors.push(Neighbor { peer_asn: 999u32, router: "stale-neighbor", latency_us: 5u32, established: true })
+        let msg = PeerUpdate {
+            asn: 999_999u32,
+            router_id: "stale-router",
+            active: true,
+            uptime_sec: 123u64,
+            rssi_dbm: -70i32,
+            cpu_load: 12.5,
+            tags,
+            prefixes,
+            location: Location { r#region: "stale-region", datacenter: "stale-dc", city: "stale-city", rack: 999u32, latitude: 1.0f32, longitude: 2.0f32 },
+            neighbors,
+            sequence: 999_999u64,
+        }
+        return roundtrip_struct<PeerUpdate>(mut msg, payload, opts)
+    }
+
+    if req.message_type == "omnibuf.conformance.TreeNode" {
+        let msg = TreeNode { id: 999u32, name: "stale-root", weight: -999i64 }
+        return roundtrip_struct<TreeNode>(mut msg, payload, opts)
+    }
+
+    if req.message_type == "omnibuf.conformance.NestedCluster" {
+        let msg = NestedCluster { cluster_name: "stale-cluster", epoch: 999u64 }
+        return roundtrip_struct<NestedCluster>(mut msg, payload, opts)
+    }
+
+    let stale_bytes = Vec.new<u8>()
+    stale_bytes.push(0xFFu8)
+    let stale_strs = Vec.new<str>()
+    stale_strs.push("stale")
+    let stale_u32s = Vec.new<u32>()
+    stale_u32s.push(999u32)
+    let msg = TestAllTypes {
+        f1_uint32: 999_999u32,
+        f5_bool: true,
+        f6_string: "stale-str",
+        f7_bytes: stale_bytes,
+        f8_sub_msg: .Some(AllTypesSubMsg { id: 999u32, label: "stale-sub", flag: true, score: -999i64 }),
+        f9_string_arr: stale_strs,
+        f10_uint32_arr: stale_u32s,
+        f20_overflow_str: "stale-overflow",
+    }
+    roundtrip_struct<TestAllTypes>(mut msg, payload, opts)
+}
+
+// ============================================================================
+// Buffered Stdin/Stdout 4-Byte LE Frame IPC Loop
+// ============================================================================
+
+priv fn ensure_bytes(mut buf: std.bytes.Bytes, mut chunk: std.bytes.Bytes, need: u64) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    while buf.len() < need {
+        chunk.clear()
+        let n: u64 = std.sys.Stdio.read_in(mut chunk)?
+        if n == 0u64 {
+            return false
+        }
+        buf.push_bytes(chunk.view_of())
+    }
+    true
+}
+
+pub fn main() fails { std.sys.IoError, omnibuf.Error } {
+    provide { std.sys.SystemStdio } {
+        let in_buf = std.bytes.Bytes.with_capacity(131_072u64)
+        let chunk = std.bytes.Bytes.with_capacity(65_536u64)
+        let enc = omnibuf.Encoder.with_capacity(4096u64)
+        let hdr_buf: [u8; 4] = [0u8; 4]
+
+        while true {
+            if !ensure_bytes(mut in_buf, mut chunk, 4u64)? {
+                break
+            }
+            let frame_len: u64 = std.bytes.load_u32_le(in_buf.view_of(), 0u64).to_u64()
+            if frame_len > MAX_FRAME_BYTES {
+                std.sys.Stdio.eprintln("frame too large")
+                fail omnibuf.Error.MessageTooLarge
+            }
+            if !ensure_bytes(mut in_buf, mut chunk, 4u64 + frame_len)? {
+                break
+            }
+            let req = try {
+                decode_request(in_buf.view_range(4u64, 4u64 + frame_len))?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("decode_request err=${e.name()} frame_len=${frame_len} buf_len=${in_buf.len()}")
+                    fail e
+                },
+            }
+            in_buf.consume(4u64 + frame_len)
+
+            let resp = handle_request(req)
+            encode_response(resp, mut enc)
+
+            let out_len: u32 = enc.len().to_u32()
+            std.bytes.store_u32_le_slice(mut hdr_buf, 0u64, out_len)
+            std.sys.Stdio.write_out(hdr_buf)?
+            if enc.len() > 0u64 {
+                std.sys.Stdio.write_out(enc.view_of())?
+            }
+        }
+    }
+}

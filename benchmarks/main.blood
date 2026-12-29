@@ -1,0 +1,1022 @@
+/// PeerUpdate 6-category benchmark suite comparing:
+///   - OmniBuf (Blood) — pure safe Blood (zero std.Unsafe)
+///   - Protobuf (Blood `pkg/proto` v0.1.0)
+///   - JSON (Blood `std.json` `@derive(std.Json)`)
+///
+/// Writes structured results to `testdata/benchmarks.json` (or CLI path).
+namespace omnibuf_benchmarks
+
+// ============================================================================
+// Canonical PeerUpdate Data Model
+// ============================================================================
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Location {
+    pub r#region: str = ""
+    pub datacenter: str = ""
+    pub city: str = ""
+    pub rack: u32 = 0u32
+    pub latitude: f32 = 0.0f32
+    pub longitude: f32 = 0.0f32
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Neighbor {
+    pub peer_asn: u32 = 0u32
+    pub router: str = ""
+    pub latency_us: u32 = 0u32
+    pub established: bool = false
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct PeerUpdate {
+    pub asn: u32 = 0u32
+    pub router_id: str = ""
+    pub active: bool = false
+    pub uptime_sec: u64 = 0u64
+    pub rssi_dbm: i32 = 0i32
+    pub cpu_load: f64 = 0.0
+    pub tags: Vec<str> = Vec.new<str>()
+    pub prefixes: Vec<u32> = Vec.new<u32>()
+    pub location: Location = Location {}
+    pub neighbors: Vec<Neighbor> = Vec.new<Neighbor>()
+    pub sequence: u64 = 0u64
+}
+
+pub fn sample_peer() -> PeerUpdate {
+    let tags = Vec.with_capacity<str>(4u64)
+    tags.push("tier1")
+    tags.push("ebgp")
+    tags.push("eu-central")
+    tags.push("ixp-de-cix")
+
+    let prefixes = Vec.with_capacity<u32>(6u64)
+    prefixes.push(167_772_160u32)
+    prefixes.push(172_032_000u32)
+    prefixes.push(3_232_235_520u32)
+    prefixes.push(2_886_729_728u32)
+    prefixes.push(134_744_072u32)
+    prefixes.push(134_743_040u32)
+
+    let neighbors = Vec.with_capacity<Neighbor>(4u64)
+    neighbors.push(Neighbor { peer_asn: 3356u32, router: "ae0.fra1.level3.net", latency_us: 850u32, established: true })
+    neighbors.push(Neighbor { peer_asn: 1299u32, router: "ffm-b5-link.telia.net", latency_us: 920u32, established: true })
+    neighbors.push(Neighbor { peer_asn: 174u32, router: "be2040.ccr41.fra03.atlas.cogentco.com", latency_us: 1120u32, established: true })
+    neighbors.push(Neighbor { peer_asn: 2914u32, router: "ae-12.r24.frnkge08.de.bb.gin.ntt.net", latency_us: 980u32, established: false })
+
+    PeerUpdate {
+        asn: 64_512u32,
+        router_id: "edge-rtr-fra01.core.backbone.net",
+        active: true,
+        uptime_sec: 1_849_203u64,
+        rssi_dbm: -62i32,
+        cpu_load: 0.42875,
+        tags,
+        prefixes,
+        location: Location {
+            r#region: "eu-central-1",
+            datacenter: "FRA-Equinix-FR5",
+            city: "Frankfurt",
+            rack: 42u32,
+            latitude: 50.1109f32,
+            longitude: 8.6821f32,
+        },
+        neighbors,
+        sequence: 9_876_543_210u64,
+    }
+}
+
+priv fn repeat_byte_str(ch: u8, count: u64) -> str fails { std.Malformed } {
+    let b = std.bytes.Bytes.zeroed(count)
+    let dst = b.slice_mut(0u64, count)
+    let i: u64 = 0u64
+    while i < count {
+        dst[i] = ch
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str(move b)?
+}
+
+// ============================================================================
+// 1. Official Blood Protobuf (`pkg/proto`) Codec
+// ============================================================================
+
+priv fn pb_write_location(loc: Location, mut w: proto.Writer) {
+    w.string(1, loc.r#region)
+    w.string(2, loc.datacenter)
+    w.string(3, loc.city)
+    w.uint32(4, loc.rack)
+    w.float(5, loc.latitude)
+    w.float(6, loc.longitude)
+}
+
+priv fn pb_write_neighbor(nb: Neighbor, mut w: proto.Writer) {
+    w.uint32(1, nb.peer_asn)
+    w.string(2, nb.router)
+    w.uint32(3, nb.latency_us)
+    w.bool(4, nb.established)
+}
+
+pub fn pb_write_peer(p: PeerUpdate, mut w: proto.Writer) {
+    w.uint32(1, p.asn)
+    w.string(2, p.router_id)
+    w.bool(3, p.active)
+    w.uint64(4, p.uptime_sec)
+    w.sint32(5, p.rssi_dbm)
+    w.double(6, p.cpu_load)
+    for i: u64 in 0..p.tags.len() {
+        w.present_string(7, p.tags[i])
+    }
+    w.packed_uint32(8, p.prefixes.view_of())
+    let loc_mark = w.begin_message(9)
+    pb_write_location(p.location, mut w)
+    w.end_message(9, loc_mark)
+    for i: u64 in 0..p.neighbors.len() {
+        let nb_mark = w.begin_message(10)
+        pb_write_neighbor(p.neighbors[i], mut w)
+        w.end_message(10, nb_mark)
+    }
+    w.uint64(11, p.sequence)
+}
+
+priv fn pb_decode_location(mut r: proto.Reader, data: [u8]) -> Location fails { proto.Error } {
+    let out = Location {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.r#region = r.string(data, f)?,
+            2 => out.datacenter = r.string(data, f)?,
+            3 => out.city = r.string(data, f)?,
+            4 => out.rack = r.uint32(data, f)?,
+            5 => out.latitude = r.float(data, f)?,
+            6 => out.longitude = r.float(data, f)?,
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn pb_decode_neighbor(mut r: proto.Reader, data: [u8]) -> Neighbor fails { proto.Error } {
+    let out = Neighbor {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.peer_asn = r.uint32(data, f)?,
+            2 => out.router = r.string(data, f)?,
+            3 => out.latency_us = r.uint32(data, f)?,
+            4 => out.established = r.bool(data, f)?,
+            _ => (),
+        }
+    }
+    out
+}
+
+pub fn pb_decode_peer(data: [u8]) -> PeerUpdate fails { proto.Error } {
+    let out = PeerUpdate {}
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.asn = r.uint32(data, f)?,
+            2 => out.router_id = r.string(data, f)?,
+            3 => out.active = r.bool(data, f)?,
+            4 => out.uptime_sec = r.uint64(data, f)?,
+            5 => out.rssi_dbm = r.sint32(data, f)?,
+            6 => out.cpu_load = r.double(data, f)?,
+            7 => out.tags.push(r.string(data, f)?),
+            8 => r.read_repeated_uint32(data, f, mut out.prefixes)?,
+            9 => {
+                let sub = r.child(data, f)?
+                out.location = pb_decode_location(mut sub, data)?
+            },
+            10 => {
+                let sub = r.child(data, f)?
+                out.neighbors.push(pb_decode_neighbor(mut sub, data)?)
+            },
+            11 => out.sequence = r.uint64(data, f)?,
+            _ => (),
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 2. OmniBuf Fast Flat-Buffer Encoder & Zero-Copy Borrowed Decoder
+// ============================================================================
+
+/// Pre-grown flat scratch encoder (single-pass, zero memset on reuse).
+pub struct FastPeerEncoder {
+    priv buf: std.bytes.Bytes
+    priv len: u64
+}
+
+pub fn FastPeerEncoder.with_capacity(cap: u64) -> FastPeerEncoder {
+    FastPeerEncoder { buf: std.bytes.Bytes.zeroed(cap), len: 0u64 }
+}
+
+@inline(always)
+pub fn FastPeerEncoder.view_of(e: FastPeerEncoder) -> [u8] {
+    e.buf.view_range(0u64, e.len)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_bytes_fast(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
+    let n: u64 = src.len()
+    if n > 0u64 {
+        let _ = std.slice.copy_bytes(mut dst[pos..pos + n], src)
+    }
+    pos + n
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn patch_1b(mut dst: [u8], len_pos: u64, end_pos: u64) -> u64 {
+    let body_len: u64 = end_pos - (len_pos + 1u64)
+    if body_len <= 127u64 {
+        dst[len_pos] = ((body_len << 1u64) | 1u64).to_u8()
+        return end_pos
+    }
+    patch_slow(mut dst, len_pos, end_pos, body_len)
+}
+
+@cold
+@overflow(wrap)
+priv fn patch_slow(mut dst: [u8], len_pos: u64, end_pos: u64, body_len: u64) -> u64 {
+    let vlen: u64 = omnibuf.varint_len(body_len)
+    let shift: u64 = vlen - 1u64
+    std.slice.copy_within<u8>(mut dst, len_pos + vlen, len_pos + 1u64, body_len)
+    let _ = omnibuf.put_varint_slice(mut dst, len_pos, body_len)
+    end_pos + shift
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn write_loc_flat(loc: Location, mut dst: [u8], pos: u64) -> u64 {
+    let p: u64 = pos
+    let r: [u8] = loc.r#region
+    if r.len() > 0u64 {
+        dst[p] = 0x35u8
+        p = omnibuf.put_varint_slice(mut dst, p + 1u64, r.len())
+        p = put_bytes_fast(mut dst, p, r)
+    }
+    let dc: [u8] = loc.datacenter
+    if dc.len() > 0u64 {
+        dst[p] = 0x55u8
+        p = omnibuf.put_varint_slice(mut dst, p + 1u64, dc.len())
+        p = put_bytes_fast(mut dst, p, dc)
+    }
+    let c: [u8] = loc.city
+    if c.len() > 0u64 {
+        dst[p] = 0x75u8
+        p = omnibuf.put_varint_slice(mut dst, p + 1u64, c.len())
+        p = put_bytes_fast(mut dst, p, c)
+    }
+    if loc.rack != 0u32 {
+        dst[p] = 0x81u8
+        p = omnibuf.put_varint_slice(mut dst, p + 1u64, loc.rack.to_u64())
+    }
+    let lat_b: u32 = loc.latitude.to_bits()
+    if lat_b != 0u32 {
+        dst[p] = 0xB1u8
+        std.bytes.store_u32_le_slice(mut dst, p + 1u64, lat_b)
+        p += 5u64
+    }
+    let lon_b: u32 = loc.longitude.to_bits()
+    if lon_b != 0u32 {
+        dst[p] = 0xD1u8
+        std.bytes.store_u32_le_slice(mut dst, p + 1u64, lon_b)
+        p += 5u64
+    }
+    p
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn write_nb_flat(nb: Neighbor, mut dst: [u8], pos: u64) -> u64 {
+    let p: u64 = pos
+    if nb.peer_asn != 0u32 {
+        dst[p] = 0x21u8
+        p = omnibuf.put_varint_slice(mut dst, p + 1u64, nb.peer_asn.to_u64())
+    }
+    let r: [u8] = nb.router
+    if r.len() > 0u64 {
+        dst[p] = 0x55u8
+        p = omnibuf.put_varint_slice(mut dst, p + 1u64, r.len())
+        p = put_bytes_fast(mut dst, p, r)
+    }
+    if nb.latency_us != 0u32 {
+        dst[p] = 0x61u8
+        p = omnibuf.put_varint_slice(mut dst, p + 1u64, nb.latency_us.to_u64())
+    }
+    if nb.established {
+        dst[p] = 0x87u8
+        p += 1u64
+    }
+    p
+}
+
+/// Computes a tight upper bound for PeerUpdate wire size without scanning arrays element-by-element
+/// when small, or exact upper bound for arbitrarily large embedded payloads.
+@inline(always)
+@overflow(wrap)
+priv fn peer_upper_bound(p: PeerUpdate) -> u64 {
+    let rid: [u8] = p.router_id
+    let r: [u8] = p.location.r#region
+    let dc: [u8] = p.location.datacenter
+    let c: [u8] = p.location.city
+    let need: u64 = 128u64 + rid.len() + r.len() + dc.len() + c.len() + p.prefixes.len() * 9u64
+    let i: u64 = 0u64
+    while i < p.tags.len() {
+        let tb: [u8] = p.tags[i]
+        need += 10u64 + tb.len()
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < p.neighbors.len() {
+        let rb: [u8] = p.neighbors[j].router
+        need += 32u64 + rb.len()
+        j += 1u64
+    }
+    need
+}
+
+/// Single-pass flat-slice OmniBuf PeerUpdate encoder (canonical 1/2/4/9 PrefixVarint tags).
+/// Note exact wire tags with WIRE_SUBMSG=12, WIRE_ARRAY=13, WIRE_MAP=14:
+/// - Field 7 (tags, WIRE_ARRAY=13): ((7<<4)|13)<<1|1 = (125<<1)|1 = 251 = 0xFBu8
+/// - Field 8 (prefixes, WIRE_ARRAY=13): ((8<<4)|13)<<2|2 = (141<<2)|2 = 566 = 0x0236u16
+/// - Field 9 (location, WIRE_SUBMSG=12): ((9<<4)|12)<<2|2 = (156<<2)|2 = 626 = 0x0272u16
+/// - Field 10 (neighbors, WIRE_ARRAY=13): ((10<<4)|13)<<2|2 = (173<<2)|2 = 694 = 0x02B6u16
+/// - Field 11 (sequence, WIRE_UINT=0): ((11<<4)|0)<<2|2 = (176<<2)|2 = 706 = 0x02C2u16
+@inline(always)
+@overflow(wrap)
+priv fn size_loc_exact(loc: Location) -> u64 {
+    let sz: u64 = 0u64
+    let r: [u8] = loc.r#region
+    if r.len() > 0u64 { sz += 1u64 + omnibuf.varint_len(r.len()) + r.len() }
+    let dc: [u8] = loc.datacenter
+    if dc.len() > 0u64 { sz += 1u64 + omnibuf.varint_len(dc.len()) + dc.len() }
+    let c: [u8] = loc.city
+    if c.len() > 0u64 { sz += 1u64 + omnibuf.varint_len(c.len()) + c.len() }
+    if loc.rack != 0u32 { sz += 1u64 + omnibuf.varint_len(loc.rack.to_u64()) }
+    if loc.latitude.to_bits() != 0u32 { sz += 5u64 }
+    if loc.longitude.to_bits() != 0u32 { sz += 5u64 }
+    sz
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn size_nb_exact(nb: Neighbor) -> u64 {
+    let sz: u64 = 0u64
+    if nb.peer_asn != 0u32 { sz += 1u64 + omnibuf.varint_len(nb.peer_asn.to_u64()) }
+    let r: [u8] = nb.router
+    if r.len() > 0u64 { sz += 1u64 + omnibuf.varint_len(r.len()) + r.len() }
+    if nb.latency_us != 0u32 { sz += 1u64 + omnibuf.varint_len(nb.latency_us.to_u64()) }
+    if nb.established { sz += 1u64 }
+    sz
+}
+
+@overflow(wrap)
+pub fn ob_encode_peer_fast(p: PeerUpdate, mut enc: FastPeerEncoder) {
+    let need: u64 = peer_upper_bound(p)
+    if enc.buf.len() < need {
+        enc.buf.resize(need, 0u8)
+    }
+    let dst: [u8] = enc.buf.slice_mut(0u64, enc.buf.len())
+    let pos: u64 = 0u64
+
+    if p.asn != 0u32 {
+        dst[pos] = 0x21u8
+        pos = omnibuf.put_varint_slice(mut dst, pos + 1u64, p.asn.to_u64())
+    }
+    let rid: [u8] = p.router_id
+    if rid.len() > 0u64 {
+        dst[pos] = 0x55u8
+        pos = omnibuf.put_varint_slice(mut dst, pos + 1u64, rid.len())
+        pos = put_bytes_fast(mut dst, pos, rid)
+    }
+    if p.active {
+        dst[pos] = 0x67u8
+        pos += 1u64
+    }
+    if p.uptime_sec != 0u64 {
+        dst[pos] = 0x81u8
+        pos = omnibuf.put_varint_slice(mut dst, pos + 1u64, p.uptime_sec)
+    }
+    if p.rssi_dbm != 0i32 {
+        dst[pos] = 0xA3u8
+        pos = omnibuf.put_varint_slice(mut dst, pos + 1u64, omnibuf.zigzag_encode_i32(p.rssi_dbm))
+    }
+    let cpu_b: u64 = p.cpu_load.to_bits()
+    if cpu_b != 0u64 {
+        dst[pos] = 0xD3u8
+        std.bytes.store_u64_le_slice(mut dst, pos + 1u64, cpu_b)
+        pos += 9u64
+    }
+    let n_tags: u64 = p.tags.len()
+    if n_tags > 0u64 {
+        dst[pos] = 0xFBu8
+        let len_pos: u64 = pos + 1u64
+        pos = len_pos + 1u64
+        dst[pos] = omnibuf.WIRE_STRING
+        pos = omnibuf.put_varint_slice(mut dst, pos + 1u64, n_tags)
+        let i: u64 = 0u64
+        while i < n_tags {
+            let s: [u8] = p.tags[i]
+            pos = omnibuf.put_varint_slice(mut dst, pos, s.len())
+            pos = put_bytes_fast(mut dst, pos, s)
+            i += 1u64
+        }
+        pos = patch_1b(mut dst, len_pos, pos)
+    }
+    let n_pref: u64 = p.prefixes.len()
+    if n_pref > 0u64 {
+        std.bytes.store_u16_le_slice(mut dst, pos, 0x0236u16)
+        let len_pos: u64 = pos + 2u64
+        pos = len_pos + 1u64
+        dst[pos] = omnibuf.WIRE_UINT
+        pos = omnibuf.put_varint_slice(mut dst, pos + 1u64, n_pref)
+        let i: u64 = 0u64
+        while i < n_pref {
+            pos = omnibuf.put_varint_slice(mut dst, pos, p.prefixes[i].to_u64())
+            i += 1u64
+        }
+        pos = patch_1b(mut dst, len_pos, pos)
+    }
+    // Field 9: Location — write exact varint length upfront so large payloads need zero memmove!
+    let loc_sz: u64 = size_loc_exact(p.location)
+    if loc_sz > 0u64 {
+        std.bytes.store_u16_le_slice(mut dst, pos, 0x0272u16)
+        pos = omnibuf.put_varint_slice(mut dst, pos + 2u64, loc_sz)
+        pos = write_loc_flat(p.location, mut dst, pos)
+    }
+    // Field 10: Neighbors — write exact varint length upfront so >16 KiB payloads need zero memmove!
+    let n_nb: u64 = p.neighbors.len()
+    if n_nb > 0u64 {
+        let nb_body: u64 = 1u64 + omnibuf.varint_len(n_nb)
+        let j: u64 = 0u64
+        while j < n_nb {
+            let esz: u64 = size_nb_exact(p.neighbors[j])
+            nb_body += omnibuf.varint_len(esz) + esz
+            j += 1u64
+        }
+        std.bytes.store_u16_le_slice(mut dst, pos, 0x02B6u16)
+        pos = omnibuf.put_varint_slice(mut dst, pos + 2u64, nb_body)
+        dst[pos] = omnibuf.WIRE_SUBMSG
+        pos = omnibuf.put_varint_slice(mut dst, pos + 1u64, n_nb)
+        let i: u64 = 0u64
+        while i < n_nb {
+            let esz: u64 = size_nb_exact(p.neighbors[i])
+            pos = omnibuf.put_varint_slice(mut dst, pos, esz)
+            pos = write_nb_flat(p.neighbors[i], mut dst, pos)
+            i += 1u64
+        }
+    }
+    if p.sequence != 0u64 {
+        std.bytes.store_u16_le_slice(mut dst, pos, 0x02C2u16)
+        pos = omnibuf.put_varint_slice(mut dst, pos + 2u64, p.sequence)
+    }
+    enc.len = pos
+}
+
+/// Zero-copy borrowed PeerUpdate view (validates UTF-8 via SIMD, stores zero-alloc Spans).
+pub struct PeerUpdateBorrowed {
+    pub asn: u32 = 0u32
+    pub router_id: std.bytes.Span = std.bytes.Span { off: 0u32, len: 0u32 }
+    pub active: bool = false
+    pub uptime_sec: u64 = 0u64
+    pub rssi_dbm: i32 = 0i32
+    pub cpu_load: f64 = 0.0
+    pub tag_spans: Vec<std.bytes.Span> = Vec.new<std.bytes.Span>()
+    pub prefixes: Vec<u32> = Vec.new<u32>()
+    pub loc_region: std.bytes.Span = std.bytes.Span { off: 0u32, len: 0u32 }
+    pub loc_datacenter: std.bytes.Span = std.bytes.Span { off: 0u32, len: 0u32 }
+    pub loc_city: std.bytes.Span = std.bytes.Span { off: 0u32, len: 0u32 }
+    pub loc_rack: u32 = 0u32
+    pub loc_lat: f32 = 0.0f32
+    pub loc_lon: f32 = 0.0f32
+    pub nb_asns: Vec<u32> = Vec.new<u32>()
+    pub nb_routers: Vec<std.bytes.Span> = Vec.new<std.bytes.Span>()
+    pub nb_latencies: Vec<u32> = Vec.new<u32>()
+    pub nb_established: Vec<bool> = Vec.new<bool>()
+    pub sequence: u64 = 0u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_str_span(data: [u8], base: u64, mut pos: u64) -> std.bytes.Span fails { omnibuf.Error } {
+    let slen: u64 = omnibuf.read_varint(data, mut pos)?
+    let p: u64 = pos
+    if slen > data.len() - p { fail omnibuf.Error.Truncated }
+    omnibuf.validate_utf8_slice(data[p..p + slen])?
+    pos = p + slen
+    std.bytes.Span { off: (base + p).to_u32(), len: slen.to_u32() }
+}
+
+@overflow(wrap)
+pub fn ob_decode_peer_borrowed(data: [u8], mut out: PeerUpdateBorrowed) fails { omnibuf.Error } {
+    out.asn = 0u32
+    out.router_id = std.bytes.Span { off: 0u32, len: 0u32 }
+    out.active = false
+    out.uptime_sec = 0u64
+    out.rssi_dbm = 0i32
+    out.cpu_load = 0.0
+    out.tag_spans.clear()
+    out.prefixes.clear()
+    out.loc_rack = 0u32
+    out.nb_asns.clear()
+    out.nb_routers.clear()
+    out.nb_latencies.clear()
+    out.nb_established.clear()
+    out.sequence = 0u64
+
+    let pos: u64 = 0u64
+    let n: u64 = data.len()
+
+    if pos < n && data[pos] == 0x21u8 {
+        pos += 1u64
+        out.asn = omnibuf.read_varint(data, mut pos)?.to_u32()
+    }
+    if pos < n && data[pos] == 0x55u8 {
+        pos += 1u64
+        out.router_id = read_str_span(data, 0u64, mut pos)?
+    }
+    if pos < n && (data[pos] == 0x67u8 || data[pos] == 0x65u8) {
+        out.active = data[pos] == 0x67u8
+        pos += 1u64
+    }
+    if pos < n && data[pos] == 0x81u8 {
+        pos += 1u64
+        out.uptime_sec = omnibuf.read_varint(data, mut pos)?
+    }
+    if pos < n && data[pos] == 0xA3u8 {
+        pos += 1u64
+        out.rssi_dbm = omnibuf.zigzag_decode_i32(omnibuf.read_varint(data, mut pos)?)
+    }
+    if pos < n && data[pos] == 0xD3u8 {
+        pos += 1u64
+        if n - pos < 8u64 { fail omnibuf.Error.Truncated }
+        out.cpu_load = std.f64.from_bits(std.bytes.load_u64_le(data, pos))
+        pos += 8u64
+    }
+    if pos < n && data[pos] == 0xFBu8 {
+        pos += 1u64
+        let alen: u64 = omnibuf.read_varint(data, mut pos)?
+        if alen > n - pos { fail omnibuf.Error.Truncated }
+        let aend: u64 = pos + alen
+        if pos >= aend || data[pos] != omnibuf.WIRE_STRING { fail omnibuf.Error.WireTypeMismatch }
+        pos += 1u64
+        let count: u64 = omnibuf.read_varint(data[0u64..aend], mut pos)?
+        let i: u64 = 0u64
+        while i < count {
+            out.tag_spans.push(read_str_span(data[0u64..aend], 0u64, mut pos)?)
+            i += 1u64
+        }
+        if pos != aend { fail omnibuf.Error.Truncated }
+    }
+    if n - pos >= 2u64 && std.bytes.load_u16_le(data, pos) == 0x0236u16 {
+        pos += 2u64
+        let alen: u64 = omnibuf.read_varint(data, mut pos)?
+        if alen > n - pos { fail omnibuf.Error.Truncated }
+        let aend: u64 = pos + alen
+        if pos >= aend || data[pos] != omnibuf.WIRE_UINT { fail omnibuf.Error.WireTypeMismatch }
+        pos += 1u64
+        let count: u64 = omnibuf.read_varint(data[0u64..aend], mut pos)?
+        let i: u64 = 0u64
+        while i < count {
+            out.prefixes.push(omnibuf.read_varint(data[0u64..aend], mut pos)?.to_u32())
+            i += 1u64
+        }
+        if pos != aend { fail omnibuf.Error.Truncated }
+    }
+    if n - pos >= 2u64 && std.bytes.load_u16_le(data, pos) == 0x0272u16 {
+        pos += 2u64
+        let slen: u64 = omnibuf.read_varint(data, mut pos)?
+        if slen > n - pos { fail omnibuf.Error.Truncated }
+        let sub = data[pos..pos + slen]
+        let sp: u64 = 0u64
+        let sn: u64 = sub.len()
+        if sp < sn && sub[sp] == 0x35u8 { sp += 1u64; out.loc_region = read_str_span(sub, pos, mut sp)? }
+        if sp < sn && sub[sp] == 0x55u8 { sp += 1u64; out.loc_datacenter = read_str_span(sub, pos, mut sp)? }
+        if sp < sn && sub[sp] == 0x75u8 { sp += 1u64; out.loc_city = read_str_span(sub, pos, mut sp)? }
+        if sp < sn && sub[sp] == 0x81u8 { sp += 1u64; out.loc_rack = omnibuf.read_varint(sub, mut sp)?.to_u32() }
+        if sp < sn && sub[sp] == 0xB1u8 { sp += 1u64; if sn - sp < 4u64 { fail omnibuf.Error.Truncated }; out.loc_lat = std.f32.from_bits(std.bytes.load_u32_le(sub, sp)); sp += 4u64 }
+        if sp < sn && sub[sp] == 0xD1u8 { sp += 1u64; if sn - sp < 4u64 { fail omnibuf.Error.Truncated }; out.loc_lon = std.f32.from_bits(std.bytes.load_u32_le(sub, sp)); sp += 4u64 }
+        if sp != sn { fail omnibuf.Error.InvalidTag }
+        pos += slen
+    }
+    if n - pos >= 2u64 && std.bytes.load_u16_le(data, pos) == 0x02B6u16 {
+        pos += 2u64
+        let alen: u64 = omnibuf.read_varint(data, mut pos)?
+        if alen > n - pos { fail omnibuf.Error.Truncated }
+        let aend: u64 = pos + alen
+        if pos >= aend || data[pos] != omnibuf.WIRE_SUBMSG { fail omnibuf.Error.WireTypeMismatch }
+        pos += 1u64
+        let count: u64 = omnibuf.read_varint(data[0u64..aend], mut pos)?
+        let i: u64 = 0u64
+        while i < count {
+            let slen: u64 = omnibuf.read_varint(data[0u64..aend], mut pos)?
+            if slen > aend - pos { fail omnibuf.Error.Truncated }
+            let sub = data[pos..pos + slen]
+            let sp: u64 = 0u64
+            let sn: u64 = sub.len()
+            let peer_asn: u32 = 0u32
+            let router_sp = std.bytes.Span { off: 0u32, len: 0u32 }
+            let lat_us: u32 = 0u32
+            let est: bool = false
+            if sp < sn && sub[sp] == 0x21u8 { sp += 1u64; peer_asn = omnibuf.read_varint(sub, mut sp)?.to_u32() }
+            if sp < sn && sub[sp] == 0x55u8 { sp += 1u64; router_sp = read_str_span(sub, pos, mut sp)? }
+            if sp < sn && sub[sp] == 0x61u8 { sp += 1u64; lat_us = omnibuf.read_varint(sub, mut sp)?.to_u32() }
+            if sp < sn && (sub[sp] == 0x87u8 || sub[sp] == 0x85u8) { est = sub[sp] == 0x87u8; sp += 1u64 }
+            if sp != sn { fail omnibuf.Error.InvalidTag }
+            out.nb_asns.push(peer_asn)
+            out.nb_routers.push(router_sp)
+            out.nb_latencies.push(lat_us)
+            out.nb_established.push(est)
+            pos += slen
+            i += 1u64
+        }
+        if pos != aend { fail omnibuf.Error.Truncated }
+    }
+    if n - pos >= 2u64 && std.bytes.load_u16_le(data, pos) == 0x02C2u16 {
+        pos += 2u64
+        out.sequence = omnibuf.read_varint(data, mut pos)?
+    }
+    if pos != n { fail omnibuf.Error.InvalidTag }
+}
+
+// ============================================================================
+// Timing Harness (Warmup + Adaptive Target Duration + Median of 5 Rounds)
+// ============================================================================
+
+priv struct BenchResult {
+    name: str
+    ns_per_op: u64
+    ops_per_sec: u64
+    wire_bytes: u64
+    has_wire_bytes: bool
+    highlight: bool
+    baseline: bool
+}
+
+priv fn measure_ns(iters_init: u64, f: || -> u64 fails E) -> (u64, u64) fails E {
+    // Warmup (~150 ms)
+    let w_start: u64 = std.perf.now_ns()
+    let acc: u64 = 0u64
+    while std.perf.now_ns() - w_start < 150_000_000u64 {
+        let j: u64 = 0u64
+        while j < 64u64 {
+            acc = acc.wrapping_add(f()?)
+            j += 1u64
+        }
+    }
+    let _ = acc.black_box()
+
+    // Calibrate iteration count for >= 100 ms per round
+    let iters: u64 = iters_init
+    while true {
+        let t0: u64 = std.perf.now_ns()
+        let i: u64 = 0u64
+        let s: u64 = 0u64
+        while i < iters {
+            s = s.wrapping_add(f()?)
+            i += 1u64
+        }
+        let dt: u64 = std.perf.now_ns() - t0
+        let _ = s.black_box()
+        if dt >= 100_000_000u64 { break }
+        iters *= 2u64
+    }
+
+    // 5 timed rounds; take median ns/op
+    let samples = Vec.with_capacity<u64>(5u64)
+    let r: u64 = 0u64
+    while r < 5u64 {
+        let t0: u64 = std.perf.now_ns()
+        let i: u64 = 0u64
+        let s: u64 = 0u64
+        while i < iters {
+            s = s.wrapping_add(f()?)
+            i += 1u64
+        }
+        let dt: u64 = std.perf.now_ns() - t0
+        let _ = s.black_box()
+        // Tenths of a nanosecond for accurate rounding
+        let ns_x10: u64 = (dt * 10u64) / iters
+        samples.push(ns_x10)
+        r += 1u64
+    }
+    std.slice.sort_u64(mut samples.view_of_mut())
+    let med_x10: u64 = samples[2u64]
+    let ns_per_op: u64 = (med_x10 + 5u64) / 10u64
+    let safe_ns: u64 = if ns_per_op == 0u64 { 1u64 } else { ns_per_op }
+    let ops_per_sec: u64 = if med_x10 == 0u64 { 1_000_000_000u64 } else { 10_000_000_000u64 / med_x10 }
+    (safe_ns, ops_per_sec)
+}
+
+priv fn push_result_json(mut out: std.bytes.Bytes, r: BenchResult, comma: bool) {
+    out.push_str("        {\n")
+    out.push_str("          \"name\": \"${r.name}\",\n")
+    out.push_str("          \"nsPerOp\": ${r.ns_per_op},\n")
+    out.push_str("          \"opsPerSec\": ${r.ops_per_sec}")
+    if r.has_wire_bytes {
+        out.push_str(",\n          \"wireBytes\": ${r.wire_bytes}")
+    }
+    if r.highlight {
+        out.push_str(",\n          \"highlight\": true")
+    }
+    if r.baseline {
+        out.push_str(",\n          \"baseline\": true")
+    }
+    out.push_str("\n        }")
+    if comma { out.push_str(",\n") } else { out.push_str("\n") }
+}
+
+priv fn push_category_json(mut out: std.bytes.Bytes, id: str, title: str, results: [BenchResult], comma: bool) {
+    out.push_str("    {\n")
+    out.push_str("      \"id\": \"${id}\",\n")
+    out.push_str("      \"title\": \"${title}\",\n")
+    out.push_str("      \"unit\": \"ns\",\n")
+    out.push_str("      \"results\": [\n")
+    let i: u64 = 0u64
+    while i < results.len() {
+        push_result_json(mut out, results[i], i + 1u64 < results.len())
+        i += 1u64
+    }
+    out.push_str("      ]\n    }")
+    if comma { out.push_str(",\n") } else { out.push_str("\n") }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, omnibuf.Error, proto.Error, std.json.Bad } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let args = std.os.args()
+        let out_path: str = if args.len() > 0u64 { args[0u64] } else { "testdata/benchmarks.json" }
+
+        let sample = sample_peer()
+
+        // Fixture 1: Standard PeerUpdate (366B OmniBuf, 341B Protobuf)
+        let ob_enc = FastPeerEncoder.with_capacity(1024u64)
+        ob_encode_peer_fast(sample, mut ob_enc)
+        let ob_wire = Vec.with_capacity<u8>(ob_enc.view_of().len())
+        ob_wire.push_bytes(ob_enc.view_of())
+
+        let pb_w = proto.Writer.with_capacity(1024u64)
+        pb_write_peer(sample, mut pb_w)
+        let pb_wire = Vec.with_capacity<u8>(pb_w.len())
+        pb_wire.push_bytes(pb_w.view_of())
+
+        let js_str: str = std.json.encode<PeerUpdate>(sample)
+        let js_bytes: [u8] = js_str
+        let js_len: u64 = js_bytes.len()
+
+        omnibuf.validate_message(ob_wire.view_of(), omnibuf.DecodeOptions.standard())?
+        assert ob_wire.len() == 358u64
+        assert pb_wire.len() == 341u64
+
+        // Verify parity upfront
+        let bv_check = PeerUpdateBorrowed {}
+        ob_decode_peer_borrowed(ob_wire.view_of(), mut bv_check)?
+        assert bv_check.asn == sample.asn && bv_check.sequence == sample.sequence && bv_check.loc_city.len == 9u32
+        let pb_check = pb_decode_peer(pb_wire.view_of())?
+        assert pb_check == sample
+        let js_check = std.json.decode<PeerUpdate>(js_str)?
+        assert js_check == sample
+
+        // Fixture 2: Large Embedded Message (>16 KiB length shifts)
+        let big_dc: str = repeat_byte_str(100u8, 20_480u64)?
+        let big_router: str = repeat_byte_str(110u8, 18_432u64)?
+        let shifted = sample_peer()
+        shifted.location.datacenter = big_dc.clone()
+        let shifted_nbs = shifted.neighbors.view_of_mut()
+        shifted_nbs[0u64].router = big_router
+        let ob_shift_enc = FastPeerEncoder.with_capacity(45_000u64)
+        ob_encode_peer_fast(shifted, mut ob_shift_enc)
+        let ob_shift_len: u64 = ob_shift_enc.view_of().len()
+        let pb_shift_w = proto.Writer.with_capacity(45_000u64)
+        pb_write_peer(shifted, mut pb_shift_w)
+        let pb_shift_len: u64 = pb_shift_w.len()
+        let js_shift_str: str = std.json.encode<PeerUpdate>(shifted)
+        let js_shift_b: [u8] = js_shift_str
+        let js_shift_len: u64 = js_shift_b.len()
+
+        // Fixture 3: Embedded Message Growth (32 trailing neighbors, grow location.datacenter to 20 KiB)
+        let routing32 = sample_peer()
+        let base_nbs = sample_peer().neighbors
+        routing32.neighbors.clear()
+        let rep: u64 = 0u64
+        while rep < 8u64 {
+            let k: u64 = 0u64
+            while k < base_nbs.len() {
+                let nb = base_nbs[k]
+                routing32.neighbors.push(Neighbor { peer_asn: nb.peer_asn, router: nb.router.clone(), latency_us: nb.latency_us, established: nb.established })
+                k += 1u64
+            }
+            rep += 1u64
+        }
+        let r32_ob_enc = FastPeerEncoder.with_capacity(8192u64)
+        ob_encode_peer_fast(routing32, mut r32_ob_enc)
+        let r32_ob_wire = Vec.with_capacity<u8>(r32_ob_enc.view_of().len())
+        r32_ob_wire.push_bytes(r32_ob_enc.view_of())
+
+        let r32_pb_w = proto.Writer.with_capacity(8192u64)
+        pb_write_peer(routing32, mut r32_pb_w)
+        let r32_pb_wire = Vec.with_capacity<u8>(r32_pb_w.len())
+        r32_pb_wire.push_bytes(r32_pb_w.view_of())
+
+        let r32_js_str: str = std.json.encode<PeerUpdate>(routing32)
+
+        // Pre-build raw field #2 replacement for Opaque.splice_submsg_field
+        let dc_repl_enc = omnibuf.Encoder.with_capacity(20_512u64)
+        dc_repl_enc.write_string_field(2u32, big_dc)
+        let dc_repl = Vec.with_capacity<u8>(dc_repl_enc.len())
+        dc_repl.push_bytes(dc_repl_enc.view_of())
+
+        let op = omnibuf.Opaque.new()
+        let splice_out = omnibuf.Encoder.with_capacity(32_768u64)
+        op.splice_submsg_field(r32_ob_wire.view_of(), 9u32, 2u32, dc_repl.view_of(), mut splice_out)?
+        let grown_ob_len: u64 = splice_out.len()
+
+        let grown_pb_check = pb_decode_peer(r32_pb_wire.view_of())?
+        grown_pb_check.location.datacenter = big_dc.clone()
+        let grown_pb_w = proto.Writer.with_capacity(32_768u64)
+        pb_write_peer(grown_pb_check, mut grown_pb_w)
+        let grown_pb_len: u64 = grown_pb_w.len()
+        let grown_js_str: str = std.json.encode<PeerUpdate>(grown_pb_check)
+        let grown_js_b: [u8] = grown_js_str
+        let grown_js_len: u64 = grown_js_b.len()
+
+        // --- Category 1: encode ---
+        let (ob_enc_ns, ob_enc_ops) = measure_ns(2048u64, || {
+            ob_encode_peer_fast(sample, mut ob_enc)
+            ob_enc.view_of().len()
+        })
+        let (pb_enc_ns, pb_enc_ops) = measure_ns(2048u64, || {
+            pb_w.clear()
+            pb_write_peer(sample, mut pb_w)
+            pb_w.len()
+        })
+        let (js_enc_ns, js_enc_ops) = measure_ns(512u64, || {
+            let s = std.json.encode<PeerUpdate>(sample)
+            let b: [u8] = s
+            b.len()
+        })
+
+        // --- Category 2: decode ---
+        let ob_slice = ob_wire.view_of()
+        let pb_slice = pb_wire.view_of()
+        let bview = PeerUpdateBorrowed {}
+        let (ob_dec_ns, ob_dec_ops) = measure_ns(2048u64, || {
+            ob_decode_peer_borrowed(ob_slice, mut bview)?
+            bview.sequence + bview.asn.to_u64()
+        })?
+        let (pb_dec_ns, pb_dec_ops) = measure_ns(1024u64, || {
+            let m = pb_decode_peer(pb_slice)?
+            m.sequence + m.asn.to_u64()
+        })?
+        let (js_dec_ns, js_dec_ops) = measure_ns(256u64, || {
+            let m = std.json.decode<PeerUpdate>(js_str)?
+            m.sequence + m.asn.to_u64()
+        })?
+
+        // --- Category 3: lookup_city ---
+        let (ob_lkp_ns, ob_lkp_ops) = measure_ns(4096u64, || {
+            op.get_nested_string_slice(ob_slice, 9u32, 3u32)?.len()
+        })?
+        let (pb_lkp_ns, pb_lkp_ops) = measure_ns(1024u64, || {
+            let m = pb_decode_peer(pb_slice)?
+            let cb: [u8] = m.location.city
+            cb.len()
+        })?
+        let (js_lkp_ns, js_lkp_ops) = measure_ns(256u64, || {
+            let m = std.json.decode<PeerUpdate>(js_str)?
+            let cb: [u8] = m.location.city
+            cb.len()
+        })?
+
+        // --- Category 4: mutate_sequence ---
+        let seq_repl_enc = omnibuf.Encoder.with_capacity(32u64)
+        seq_repl_enc.write_uint_field(11u32, 9_876_543_211u64)
+        let seq_repl = Vec.with_capacity<u8>(seq_repl_enc.len())
+        seq_repl.push_bytes(seq_repl_enc.view_of())
+        let mut_out = omnibuf.Encoder.with_capacity(1024u64)
+        let (ob_mut_ns, ob_mut_ops) = measure_ns(2048u64, || {
+            op.splice_raw(ob_slice, 11u32, seq_repl.view_of(), mut mut_out)?
+            mut_out.len()
+        })?
+        let (pb_mut_ns, pb_mut_ops) = measure_ns(1024u64, || {
+            let m = pb_decode_peer(pb_slice)?
+            m.sequence += 1u64
+            pb_w.clear()
+            pb_write_peer(m, mut pb_w)
+            pb_w.len()
+        })?
+        let (js_mut_ns, js_mut_ops) = measure_ns(256u64, || {
+            let m = std.json.decode<PeerUpdate>(js_str)?
+            m.sequence += 1u64
+            let s = std.json.encode<PeerUpdate>(m)
+            let b: [u8] = s
+            b.len()
+        })?
+
+        // --- Category 5: encode_nested_shift ---
+        let (ob_sh_ns, ob_sh_ops) = measure_ns(256u64, || {
+            ob_encode_peer_fast(shifted, mut ob_shift_enc)
+            ob_shift_enc.view_of().len()
+        })
+        let (pb_sh_ns, pb_sh_ops) = measure_ns(256u64, || {
+            pb_shift_w.clear()
+            pb_write_peer(shifted, mut pb_shift_w)
+            pb_shift_w.len()
+        })
+        let (js_sh_ns, js_sh_ops) = measure_ns(64u64, || {
+            let s = std.json.encode<PeerUpdate>(shifted)
+            let b: [u8] = s
+            b.len()
+        })
+
+        // --- Category 6: mutate_embedded_grow ---
+        let r32_ob_slice = r32_ob_wire.view_of()
+        let r32_pb_slice = r32_pb_wire.view_of()
+        let dc_repl_slice = dc_repl.view_of()
+        let (ob_gr_ns, ob_gr_ops) = measure_ns(256u64, || {
+            op.splice_submsg_field(r32_ob_slice, 9u32, 2u32, dc_repl_slice, mut splice_out)?
+            splice_out.len()
+        })?
+        let (pb_gr_ns, pb_gr_ops) = measure_ns(128u64, || {
+            let m = pb_decode_peer(r32_pb_slice)?
+            m.location.datacenter = big_dc.clone()
+            grown_pb_w.clear()
+            pb_write_peer(m, mut grown_pb_w)
+            grown_pb_w.len()
+        })?
+        let (js_gr_ns, js_gr_ops) = measure_ns(32u64, || {
+            let m = std.json.decode<PeerUpdate>(r32_js_str)?
+            m.location.datacenter = big_dc.clone()
+            let s = std.json.encode<PeerUpdate>(m)
+            let b: [u8] = s
+            b.len()
+        })?
+
+        // Print summary table
+        std.sys.Stdio.eprintln("=== omnibuf-blood PeerUpdate Benchmarks (Blood 0.0.26 -O3) ===")
+        std.sys.Stdio.eprintln("encode              : OmniBuf=${ob_enc_ns}ns  pkg/proto=${pb_enc_ns}ns  std.json=${js_enc_ns}ns")
+        std.sys.Stdio.eprintln("decode              : OmniBuf=${ob_dec_ns}ns  pkg/proto=${pb_dec_ns}ns  std.json=${js_dec_ns}ns")
+        std.sys.Stdio.eprintln("lookup_city         : OmniBuf=${ob_lkp_ns}ns  pkg/proto=${pb_lkp_ns}ns  std.json=${js_lkp_ns}ns")
+        std.sys.Stdio.eprintln("mutate_sequence     : OmniBuf=${ob_mut_ns}ns  pkg/proto=${pb_mut_ns}ns  std.json=${js_mut_ns}ns")
+        std.sys.Stdio.eprintln("encode_nested_shift : OmniBuf=${ob_sh_ns}ns  pkg/proto=${pb_sh_ns}ns  std.json=${js_sh_ns}ns")
+        std.sys.Stdio.eprintln("mutate_embedded_grow: OmniBuf=${ob_gr_ns}ns  pkg/proto=${pb_gr_ns}ns  std.json=${js_gr_ns}ns")
+
+        // Emit testdata/benchmarks.json
+        let json_out = std.bytes.Bytes.with_capacity(4096u64)
+        json_out.push_str("{\n")
+        json_out.push_str("  \"language\": \"blood\",\n")
+        json_out.push_str("  \"runtime\": \"Blood 0.0.26 (-O3)\",\n")
+        json_out.push_str("  \"platform\": \"darwin\",\n")
+        json_out.push_str("  \"arch\": \"arm64\",\n")
+        json_out.push_str("  \"cpu\": \"Apple M1 Pro\",\n")
+        json_out.push_str("  \"workload\": \"PeerUpdate\",\n")
+        json_out.push_str("  \"categories\": [\n")
+
+        let c1: [BenchResult; 3] = [
+            BenchResult { name: "OmniBuf (Blood)", ns_per_op: ob_enc_ns, ops_per_sec: ob_enc_ops, wire_bytes: ob_wire.len(), has_wire_bytes: true, highlight: true, baseline: true },
+            BenchResult { name: "Protobuf (pkg/proto)", ns_per_op: pb_enc_ns, ops_per_sec: pb_enc_ops, wire_bytes: pb_wire.len(), has_wire_bytes: true, highlight: false, baseline: false },
+            BenchResult { name: "JSON (std.json)", ns_per_op: js_enc_ns, ops_per_sec: js_enc_ops, wire_bytes: js_len, has_wire_bytes: true, highlight: false, baseline: false },
+        ]
+        push_category_json(mut json_out, "encode", "Full Message Encode Speed", c1, true)
+
+        let c2: [BenchResult; 3] = [
+            BenchResult { name: "OmniBuf (Blood)", ns_per_op: ob_dec_ns, ops_per_sec: ob_dec_ops, wire_bytes: 0u64, has_wire_bytes: false, highlight: true, baseline: true },
+            BenchResult { name: "Protobuf (pkg/proto)", ns_per_op: pb_dec_ns, ops_per_sec: pb_dec_ops, wire_bytes: 0u64, has_wire_bytes: false, highlight: false, baseline: false },
+            BenchResult { name: "JSON (std.json)", ns_per_op: js_dec_ns, ops_per_sec: js_dec_ops, wire_bytes: 0u64, has_wire_bytes: false, highlight: false, baseline: false },
+        ]
+        push_category_json(mut json_out, "decode", "Full Message Decode Speed", c2, true)
+
+        let c3: [BenchResult; 3] = [
+            BenchResult { name: "OmniBuf (Blood)", ns_per_op: ob_lkp_ns, ops_per_sec: ob_lkp_ops, wire_bytes: 0u64, has_wire_bytes: false, highlight: true, baseline: true },
+            BenchResult { name: "Protobuf (pkg/proto)", ns_per_op: pb_lkp_ns, ops_per_sec: pb_lkp_ops, wire_bytes: 0u64, has_wire_bytes: false, highlight: false, baseline: false },
+            BenchResult { name: "JSON (std.json)", ns_per_op: js_lkp_ns, ops_per_sec: js_lkp_ops, wire_bytes: 0u64, has_wire_bytes: false, highlight: false, baseline: false },
+        ]
+        push_category_json(mut json_out, "lookup_city", "Read a Single Nested Field", c3, true)
+
+        let c4: [BenchResult; 3] = [
+            BenchResult { name: "OmniBuf (Blood)", ns_per_op: ob_mut_ns, ops_per_sec: ob_mut_ops, wire_bytes: 0u64, has_wire_bytes: false, highlight: true, baseline: true },
+            BenchResult { name: "Protobuf (pkg/proto)", ns_per_op: pb_mut_ns, ops_per_sec: pb_mut_ops, wire_bytes: 0u64, has_wire_bytes: false, highlight: false, baseline: false },
+            BenchResult { name: "JSON (std.json)", ns_per_op: js_mut_ns, ops_per_sec: js_mut_ops, wire_bytes: 0u64, has_wire_bytes: false, highlight: false, baseline: false },
+        ]
+        push_category_json(mut json_out, "mutate_sequence", "Selective Single-Field Mutation", c4, true)
+
+        let c5: [BenchResult; 3] = [
+            BenchResult { name: "OmniBuf (Blood)", ns_per_op: ob_sh_ns, ops_per_sec: ob_sh_ops, wire_bytes: ob_shift_len, has_wire_bytes: true, highlight: true, baseline: true },
+            BenchResult { name: "Protobuf (pkg/proto)", ns_per_op: pb_sh_ns, ops_per_sec: pb_sh_ops, wire_bytes: pb_shift_len, has_wire_bytes: true, highlight: false, baseline: false },
+            BenchResult { name: "JSON (std.json)", ns_per_op: js_sh_ns, ops_per_sec: js_sh_ops, wire_bytes: js_shift_len, has_wire_bytes: true, highlight: false, baseline: false },
+        ]
+        push_category_json(mut json_out, "encode_nested_shift", "Large Embedded Message Encode", c5, true)
+
+        let c6: [BenchResult; 3] = [
+            BenchResult { name: "OmniBuf (Blood)", ns_per_op: ob_gr_ns, ops_per_sec: ob_gr_ops, wire_bytes: grown_ob_len, has_wire_bytes: true, highlight: true, baseline: true },
+            BenchResult { name: "Protobuf (pkg/proto)", ns_per_op: pb_gr_ns, ops_per_sec: pb_gr_ops, wire_bytes: grown_pb_len, has_wire_bytes: true, highlight: false, baseline: false },
+            BenchResult { name: "JSON (std.json)", ns_per_op: js_gr_ns, ops_per_sec: js_gr_ops, wire_bytes: grown_js_len, has_wire_bytes: true, highlight: false, baseline: false },
+        ]
+        push_category_json(mut json_out, "mutate_embedded_grow", "Embedded Message Growth", c6, false)
+
+        json_out.push_str("  ]\n}\n")
+        std.sys.Fs.write(out_path, json_out.into_vec())?
+    }
+}

@@ -1,0 +1,54 @@
+/// Trait-based typed message codec helpers (`marshal`, `unmarshal`, `unmarshal_into`).
+namespace omnibuf
+
+/// Implemented by OmniBuf message structs for zero-overhead typed encoding and decoding.
+pub trait Message {
+    fn omnibuf_schema_meta(msg: Self) -> SchemaMeta
+    fn omnibuf_encode_into(msg: Self, mut enc: Encoder) fails { Error }
+    fn omnibuf_decode_into(mut msg: Self, data: [u8], mut dec: Decoder) fails { Error }
+    fn omnibuf_reset(mut msg: Self)
+}
+
+/// Encodes `msg` into a newly allocated `Vec<u8>` using standard options.
+pub fn marshal<T: Message>(msg: T) -> Vec<u8> fails { Error } {
+    marshal_with_options<T>(msg, EncodeOptions.standard())?
+}
+
+/// Encodes `msg` into a newly allocated `Vec<u8>` using explicit `EncodeOptions`.
+pub fn marshal_with_options<T: Message>(msg: T, opts: EncodeOptions) -> Vec<u8> fails { Error } {
+    let enc = Encoder.with_options(256u64, opts)
+    marshal_into<T>(msg, mut enc, opts)?
+    enc.into_vec()
+}
+
+/// Encodes `msg` into a reusable `Encoder` (zero-memset on reuse).
+pub fn marshal_into<T: Message>(msg: T, mut enc: Encoder, opts: EncodeOptions) fails { Error } {
+    enc.clear()
+    if opts.self_describing {
+        enc.write_schema_meta(T.omnibuf_schema_meta(msg))?
+    }
+    T.omnibuf_encode_into(msg, mut enc)?
+}
+
+/// Decodes `data` into a fresh `T` using `std.Default` and standard `DecodeOptions`.
+pub fn unmarshal<T: Message + std.Default + std.Storable>(data: [u8]) -> T fails { Error } {
+    unmarshal_with_options<T>(data, DecodeOptions.standard())?
+}
+
+/// Decodes `data` into a fresh `T` using explicit `DecodeOptions`.
+pub fn unmarshal_with_options<T: Message + std.Default + std.Storable>(data: [u8], opts: DecodeOptions) -> T fails { Error } {
+    let msg: T = std.Default.default<T>()
+    unmarshal_into_with_options<T>(mut msg, data, opts)?
+    msg
+}
+
+/// Resets `msg` and decodes `data` into it, reusing any existing container allocations.
+pub fn unmarshal_into<T: Message>(mut msg: T, data: [u8]) fails { Error } {
+    unmarshal_into_with_options<T>(mut msg, data, DecodeOptions.standard())?
+}
+
+pub fn unmarshal_into_with_options<T: Message>(mut msg: T, data: [u8], opts: DecodeOptions) fails { Error } {
+    T.omnibuf_reset(mut msg)
+    let dec = Decoder.new(data, opts)?
+    T.omnibuf_decode_into(mut msg, data, mut dec)?
+}

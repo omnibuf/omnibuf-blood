@@ -1,0 +1,150 @@
+/// Comprehensive unit and security regression test suite for `omnibuf`.
+namespace omnibuf
+
+test "prefix varint boundary roundtrip (1B through 9B)" {
+    let vals: [u64; 14] = [
+        0u64, 1u64, 127u64, 128u64, 16_383u64, 16_384u64,
+        2_097_151u64, 2_097_152u64, 268_435_455u64, 268_435_456u64,
+        34_359_738_367u64, 72_057_594_037_927_935u64, 72_057_594_037_927_936u64,
+        18_446_744_073_709_551_615u64,
+    ]
+    let enc = Encoder.new()
+    for i: u64 in 0..14u64 {
+        enc.write_varint(vals[i])
+    }
+    let wire = enc.view_of()
+    let pos: u64 = 0u64
+    for i: u64 in 0..14u64 {
+        let got: u64 = read_varint(wire, mut pos)?
+        assert got == vals[i]
+    }
+    assert pos == wire.len()
+}
+
+test "zigzag i32 and i64 edge cases" {
+    assert zigzag_decode_i32(zigzag_encode_i32(0i32)) == 0i32
+    assert zigzag_decode_i32(zigzag_encode_i32(-1i32)) == -1i32
+    assert zigzag_decode_i32(zigzag_encode_i32(1i32)) == 1i32
+    assert zigzag_decode_i32(zigzag_encode_i32(-2_147_483_648i32)) == -2_147_483_648i32
+    assert zigzag_decode_i32(zigzag_encode_i32(2_147_483_647i32)) == 2_147_483_647i32
+
+    assert zigzag_decode_i64(zigzag_encode_i64(0i64)) == 0i64
+    assert zigzag_decode_i64(zigzag_encode_i64(-1i64)) == -1i64
+    assert zigzag_decode_i64(zigzag_encode_i64(-9_223_372_036_854_775_808i64)) == -9_223_372_036_854_775_808i64
+    assert zigzag_decode_i64(zigzag_encode_i64(9_223_372_036_854_775_807i64)) == 9_223_372_036_854_775_807i64
+}
+
+test "container backpatching across 127B and 128B boundaries" {
+    let enc = Encoder.new()
+    let m1 = enc.begin_submsg_field(1u32)?
+    for i: u64 in 0..64u64 {
+        enc.write_uint_field(1u32, i)
+    }
+    enc.end_container(m1)
+    validate_message(enc.view_of(), DecodeOptions.standard())?
+    assert enc.len() > 128u64
+}
+
+test "opaque lookup, nested string lookup, splice, and delete" {
+    let enc = Encoder.new()
+    enc.write_uint_field(1u32, 64_512u64)
+    enc.write_string_field(2u32, "edge-rtr")
+    let loc_mark = enc.begin_submsg_field(9u32)?
+    enc.write_string_field(1u32, "eu-central-1")
+    enc.write_string_field(3u32, "Frankfurt")
+    enc.end_container(loc_mark)
+    enc.write_uint_field(11u32, 9_876_543_210u64)
+
+    let wire = enc.view_of()
+    let op = Opaque.new()
+    assert op.get_u32(wire, 1u32)? == 64_512u32
+    assert op.get_string(wire, 2u32)? == "edge-rtr"
+    assert op.get_u64(wire, 11u32)? == 9_876_543_210u64
+    let city = op.get_nested_string_slice(wire, 9u32, 3u32)?
+    assert std.bytes.eq(city, "Frankfurt")
+
+    let out = Encoder.new()
+    op.splice_u64(wire, 11u32, 42u64, mut out)?
+    assert op.get_u64(out.view_of(), 11u32)? == 42u64
+    assert op.get_u32(out.view_of(), 1u32)? == 64_512u32
+
+    let del_out = Encoder.new()
+    op.delete_field(out.view_of(), 2u32, mut del_out)?
+    let missing: Option<Error> = try { let _ = op.get_string(del_out.view_of(), 2u32)?; .None } catch { e => .Some(e) }
+    assert missing == .Some(Error.FieldNotFound)
+}
+
+test "blind decode resolves trailing Field #0 and canonical JSON" {
+    let enc = Encoder.new()
+    enc.write_uint_field(1u32, 64_512u64)
+    enc.write_string_field(2u32, "Frankfurt")
+    enc.write_float64_field(3u32, -0.0)
+    enc.write_bytes_field(4u32, "hi")
+
+    let meta = SchemaMeta.with_name("Sample")
+    meta.add_field(1u32, "asn")
+    meta.add_field(2u32, "city")
+    meta.add_field(3u32, "neg_zero")
+    meta.add_field(4u32, "raw")
+    enc.write_schema_meta(meta)?
+
+    let js = decode_blind_json(enc.view_of())?
+    assert js == "{\"asn\":64512,\"city\":\"Frankfurt\",\"neg_zero\":-0,\"raw\":\"aGk=\"}"
+}
+
+test "security: reject negative/huge 64-bit length and element amplification" {
+    // 9-byte PrefixVarint claiming 0xFFFF_FFFF_FFFF_FFFF bytes in WIRE_STRING
+    let bad_len: [u8; 10] = [0x35u8, 0x00u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    let rejected: Option<Error> = try { validate_message(bad_len, DecodeOptions.standard())?; .None } catch { e => .Some(e) }
+    assert rejected == .Some(Error.Truncated)
+
+    // Array header claiming 2_000_000 elements exceeds DEFAULT_MAX_ELEMENTS (1_048_576)
+    let enc = Encoder.new()
+    enc.write_tag(1u32, WIRE_ARRAY)
+    let mark = enc.begin_container()?
+    enc.write_byte(WIRE_UINT)
+    enc.write_varint(2_000_000u64)
+    enc.end_container(mark)
+    let amp_rejected: Option<Error> = try { validate_message(enc.view_of(), DecodeOptions.standard())?; .None } catch { e => .Some(e) }
+    assert amp_rejected == .Some(Error.ElementLimitExceeded)
+}
+
+test "security: reject bad UTF-8 in unknown fields and corrupt earlier submsg segment" {
+    // Field 99 WIRE_STRING (tag = (99<<4)|10 = 1594 -> 2B PrefixVarint 0x18EA) with invalid UTF-8 [0xFF, 0xFE]
+    let bad_utf8: [u8; 5] = [0xEAu8, 0x18u8, 0x05u8, 0xFFu8, 0xFEu8]
+    let utf8_rej: Option<Error> = try { validate_message(bad_utf8, DecodeOptions.standard())?; .None } catch { e => .Some(e) }
+    assert utf8_rej == .Some(Error.InvalidUtf8)
+
+    // Spec section 2: first submsg segment has bad UTF-8, second segment is valid
+    let enc = Encoder.new()
+    let m1 = enc.begin_submsg_field(5u32)?
+    enc.write_tag(1u32, WIRE_STRING)
+    enc.write_varint(2u64)
+    enc.write_byte(0xFFu8)
+    enc.write_byte(0xFEu8)
+    enc.end_container(m1)
+    let m2 = enc.begin_submsg_field(5u32)?
+    enc.write_string_field(1u32, "valid")
+    enc.end_container(m2)
+
+    let op = Opaque.new()
+    let seg_rej: Option<Error> = try { let _ = op.get_submsg_bytes(enc.view_of(), 5u32)?; .None } catch { e => .Some(e) }
+    assert seg_rej == .Some(Error.InvalidUtf8)
+    let blind_rej: Option<Error> = try { let _ = decode_blind(enc.view_of())?; .None } catch { e => .Some(e) }
+    assert blind_rej == .Some(Error.InvalidUtf8)
+}
+
+test "security: enforce depth limit on nested submessages" {
+    let inner = Vec.new<u8>()
+    let d: u64 = 0u64
+    while d < 35u64 {
+        let enc = Encoder.new()
+        let m = enc.begin_submsg_field(1u32)?
+        enc.write_raw_bytes(inner.view_of())
+        enc.end_container(m)
+        inner = enc.into_vec()
+        d += 1u64
+    }
+    let depth_rej: Option<Error> = try { validate_message(inner.view_of(), DecodeOptions.standard())?; .None } catch { e => .Some(e) }
+    assert depth_rej == .Some(Error.DepthLimitExceeded)
+}

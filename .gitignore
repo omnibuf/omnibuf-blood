@@ -1,0 +1,8 @@
+.blood/
+bin/
+dist/
+conformance/.blood/
+benchmarks/.blood/
+*.profdata
+*.profraw
+.DS_Store

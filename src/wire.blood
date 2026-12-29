@@ -1,0 +1,510 @@
+/// OmniBuf v1 wire-level encoding, decoding, header-hopping, and Spec section 2 validation.
+namespace omnibuf
+
+// ============================================================================
+// ZigZag & PrefixVarint Primitives
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_encode_i32(v: i32) -> u64 {
+    let u: u32 = ((v << 1i32) ^ (v >> 31i32)).to_u32()
+    u.to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_decode_i32(v: u64) -> i32 {
+    let u: u32 = v.to_u32()
+    ((u >> 1u32) ^ (0u32 - (u & 1u32))).to_i32()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_encode_i64(v: i64) -> u64 {
+    ((v << 1i64) ^ (v >> 63i64)).to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_decode_i64(v: u64) -> i64 {
+    ((v >> 1u64) ^ (0u64 - (v & 1u64))).to_i64()
+}
+
+@inline(always)
+pub fn varint_len(v: u64) -> u64 {
+    if v <= 127u64 { return 1u64 }
+    if v <= 16_383u64 { return 2u64 }
+    if v <= 536_870_911u64 { return 4u64 }
+    9u64
+}
+
+/// Writes an OmniBuf 1/2/4/9-byte PrefixVarint into `dst[pos..]` assuming at least 9 bytes remain.
+@inline(always)
+@overflow(wrap)
+pub fn put_varint_slice(mut dst: [u8], pos: u64, v: u64) -> u64 {
+    if v <= 127u64 {
+        dst[pos] = ((v << 1u64) | 1u64).to_u8()
+        return pos + 1u64
+    }
+    if v <= 16_383u64 {
+        std.bytes.store_u16_le_slice(mut dst, pos, ((v << 2u64) | 2u64).to_u16())
+        return pos + 2u64
+    }
+    if v <= 536_870_911u64 {
+        std.bytes.store_u32_le_slice(mut dst, pos, ((v << 3u64) | 4u64).to_u32())
+        return pos + 4u64
+    }
+    put_varint_slice_9(mut dst, pos, v)
+}
+
+@cold
+@overflow(wrap)
+priv fn put_varint_slice_9(mut dst: [u8], pos: u64, v: u64) -> u64 {
+    dst[pos] = 0u8
+    std.bytes.store_u64_le_slice(mut dst, pos + 1u64, v)
+    pos + 9u64
+}
+
+/// Decodes an OmniBuf 1/2/4/9-byte PrefixVarint from `data[pos..]` and advances `pos`.
+/// Rejects reserved prefixes where `(b0 & 7) == 0` and `b0 != 0`.
+@inline(always)
+@overflow(wrap)
+pub fn read_varint(data: [u8], mut pos: u64) -> u64 fails { Error } {
+    let p: u64 = pos
+    let n: u64 = data.len()
+    if p >= n { fail Error.Truncated }
+    let b0: u8 = data[p]
+    if (b0 & 1u8) != 0u8 {
+        pos = p + 1u64
+        return (b0 >> 1u8).to_u64()
+    }
+    if (b0 & 2u8) != 0u8 {
+        if n - p < 2u64 { fail Error.Truncated }
+        let w: u16 = std.bytes.load_u16_le(data, p)
+        pos = p + 2u64
+        return (w >> 2u16).to_u64()
+    }
+    if (b0 & 4u8) != 0u8 {
+        if n - p < 4u64 { fail Error.Truncated }
+        let w: u32 = std.bytes.load_u32_le(data, p)
+        pos = p + 4u64
+        return (w >> 3u32).to_u64()
+    }
+    if b0 == 0u8 {
+        if n - p < 9u64 { fail Error.Truncated }
+        let v: u64 = std.bytes.load_u64_le(data, p + 1u64)
+        pos = p + 9u64
+        return v
+    }
+    fail Error.InvalidTag
+}
+
+// ============================================================================
+// Tags & Wire Type Predicates
+// ============================================================================
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Tag {
+    pub field_num: u32
+    pub wire_type: u8
+}
+
+@inline(always)
+pub fn is_valid_wire_type(wt: u8) -> bool {
+    wt <= WIRE_EXTENDED
+}
+
+@inline(always)
+pub fn is_valid_container_elem_type(wt: u8) -> bool {
+    wt <= WIRE_EXTENDED && wt != WIRE_BOOL_TRUE
+}
+
+@inline(always)
+pub fn is_valid_map_key_type(wt: u8) -> bool {
+    (wt <= WIRE_SFIXED64 && wt != WIRE_BOOL_TRUE) || wt == WIRE_STRING
+}
+
+@inline(always)
+pub fn make_tag(field_num: u32, wire_type: u8) -> u64 {
+    (field_num.to_u64() << 4u64) | (wire_type & 0x0Fu8).to_u64()
+}
+
+/// Decodes and validates a field tag. Rejects field numbers > MAX_FIELD_NUMBER
+/// and field number 0 with any wire type other than WIRE_SUBMSG.
+@inline(always)
+@overflow(wrap)
+pub fn read_tag(data: [u8], mut pos: u64) -> Tag fails { Error } {
+    let raw: u64 = read_varint(data, mut pos)?
+    let wt: u8 = (raw & 0x0Fu64).to_u8()
+    let fnum64: u64 = raw >> 4u64
+    if wt > WIRE_EXTENDED {
+        fail Error.InvalidWireType
+    }
+    if fnum64 > MAX_FIELD_NUMBER.to_u64() {
+        fail Error.InvalidFieldNumber
+    }
+    let fnum: u32 = fnum64.to_u32()
+    if fnum == 0u32 && wt != WIRE_SUBMSG {
+        fail Error.InvalidFieldNumber
+    }
+    Tag { field_num: fnum, wire_type: wt }
+}
+
+/// Validates a UTF-8 byte slice using Blood's SIMD `std.bytes.validate_utf8`.
+@inline(always)
+pub fn validate_utf8_slice(slice: [u8]) fails { Error } {
+    try { std.bytes.validate_utf8(slice)? } catch { std.Malformed { .. } => fail Error.InvalidUtf8 }
+}
+
+// ============================================================================
+// Header-Hop (O(1) Value Skip for Opaque Views)
+// ============================================================================
+
+/// Skips a single field payload starting at `pos` without validating nested contents.
+/// Use `validate_value` when strict structural/UTF-8 validation is required.
+@inline(always)
+@overflow(wrap)
+pub fn hop_value(data: [u8], pos: u64, wt: u8) -> u64 fails { Error } {
+    let n: u64 = data.len()
+    match wt {
+        0u8 | 1u8 => {
+            let p: u64 = pos
+            let _ = read_varint(data, mut p)?
+            p
+        },
+        2u8 | 3u8 => pos,
+        4u8 | 6u8 | 8u8 => {
+            if n - pos < 4u64 { fail Error.Truncated }
+            pos + 4u64
+        },
+        5u8 | 7u8 | 9u8 => {
+            if n - pos < 8u64 { fail Error.Truncated }
+            pos + 8u64
+        },
+        10u8 | 11u8 | 12u8 | 13u8 | 14u8 | 15u8 => {
+            let p: u64 = pos
+            let l: u64 = read_varint(data, mut p)?
+            if l > n - p { fail Error.Truncated }
+            p + l
+        },
+        _ => fail Error.InvalidWireType,
+    }
+}
+
+// ============================================================================
+// Strict Recursive Validator (Spec Section 2, Field #0, Strict UTF-8, Budget)
+// ============================================================================
+
+/// Checks that no two distinct field numbers in `meta.fields` share the same name (Spec §8.2).
+pub fn check_schema_meta_collisions(meta: SchemaMeta) fails { Error } {
+    let seen = Map.new<str, u32>()
+    let collision: bool = false
+    meta.fields.for_each(|fid, name| {
+        if seen.get_view(name) is .Some(prev_fid) {
+            if prev_fid != fid {
+                collision = true
+            }
+        } else {
+            seen.insert(name.clone(), fid)
+        }
+    })
+    if collision {
+        fail Error.InvalidSchemaMeta
+    }
+}
+
+/// Validates a Field #0 SchemaMeta payload recursively within `depth` and `budget`.
+pub fn validate_schema_meta(data: [u8], depth: u64, mut budget: DecodeBudget) fails { Error } {
+    let meta = decode_schema_meta(data, depth, mut budget)?
+    check_schema_meta_collisions(meta)?
+}
+
+/// Decodes Field #0 SchemaMeta into an owned `SchemaMeta`, validating all fields,
+/// depth (`depth + 2` per children map + submsg), UTF-8, and name collisions.
+@overflow(wrap)
+pub fn decode_schema_meta(data: [u8], depth: u64, mut budget: DecodeBudget) -> SchemaMeta fails { Error } {
+    budget.check_depth(depth)?
+    let out = SchemaMeta.empty()
+    let pos: u64 = 0u64
+    let n: u64 = data.len()
+    while pos < n {
+        let tag: Tag = read_tag(data, mut pos)?
+        if tag.field_num == 0u32 {
+            fail Error.InvalidSchemaMeta
+        }
+        budget.charge_elements(1u64)?
+        match tag.field_num {
+            1u32 => {
+                if tag.wire_type != WIRE_STRING { fail Error.InvalidSchemaMeta }
+                let slen: u64 = read_varint(data, mut pos)?
+                if slen > n - pos { fail Error.Truncated }
+                budget.charge_alloc(slen)?
+                out.type_name = try { std.bytes.to_str(data[pos..pos + slen])? } catch { std.Malformed { .. } => fail Error.InvalidUtf8 }
+                pos += slen
+            },
+            2u32 => {
+                if tag.wire_type != WIRE_MAP { fail Error.InvalidSchemaMeta }
+                budget.check_depth(depth + 1u64)?
+                let mlen: u64 = read_varint(data, mut pos)?
+                if mlen > n - pos { fail Error.Truncated }
+                let mend: u64 = pos + mlen
+                if mend - pos < 2u64 { fail Error.Truncated }
+                let kwt: u8 = data[pos]
+                let vwt: u8 = data[pos + 1u64]
+                pos += 2u64
+                if kwt != WIRE_UINT || vwt != WIRE_STRING { fail Error.InvalidSchemaMeta }
+                let count: u64 = read_varint(data[0u64..mend], mut pos)?
+                budget.charge_elements(count)?
+                let i: u64 = 0u64
+                while i < count {
+                    let fid: u64 = read_varint(data[0u64..mend], mut pos)?
+                    if fid == 0u64 || fid > MAX_FIELD_NUMBER.to_u64() {
+                        fail Error.InvalidSchemaMeta
+                    }
+                    let vlen: u64 = read_varint(data[0u64..mend], mut pos)?
+                    if vlen > mend - pos { fail Error.Truncated }
+                    budget.charge_alloc(vlen)?
+                    let name = try { std.bytes.to_str(data[pos..pos + vlen])? } catch { std.Malformed { .. } => fail Error.InvalidUtf8 }
+                    out.fields.insert(fid.to_u32(), name)
+                    pos += vlen
+                    i += 1u64
+                }
+                if pos != mend { fail Error.InvalidSchemaMeta }
+            },
+            3u32 => {
+                if tag.wire_type != WIRE_MAP { fail Error.InvalidSchemaMeta }
+                budget.check_depth(depth + 1u64)?
+                let mlen: u64 = read_varint(data, mut pos)?
+                if mlen > n - pos { fail Error.Truncated }
+                let mend: u64 = pos + mlen
+                if mend - pos < 2u64 { fail Error.Truncated }
+                let kwt: u8 = data[pos]
+                let vwt: u8 = data[pos + 1u64]
+                pos += 2u64
+                if kwt != WIRE_UINT || vwt != WIRE_SUBMSG { fail Error.InvalidSchemaMeta }
+                let count: u64 = read_varint(data[0u64..mend], mut pos)?
+                budget.charge_elements(count)?
+                // Within a single WireMap occurrence, duplicate keys replace (last-write-wins).
+                // Across separate field #3 occurrences, child SchemaMetas merge.
+                let map_entries = Map.new<u32, Box<SchemaMeta>>()
+                let i: u64 = 0u64
+                while i < count {
+                    let fid: u64 = read_varint(data[0u64..mend], mut pos)?
+                    if fid == 0u64 || fid > MAX_FIELD_NUMBER.to_u64() {
+                        fail Error.InvalidSchemaMeta
+                    }
+                    let slen: u64 = read_varint(data[0u64..mend], mut pos)?
+                    if slen > mend - pos { fail Error.Truncated }
+                    // Each children map entry traverses WireMap (+1) + WireSubMsg (+1) = depth + 2.
+                    let sub = decode_schema_meta(data[pos..pos + slen], depth + 2u64, mut budget)?
+                    map_entries.insert(fid.to_u32(), Box.new<SchemaMeta>(move sub))
+                    pos += slen
+                    i += 1u64
+                }
+                if pos != mend { fail Error.InvalidSchemaMeta }
+                let merged_collision: bool = false
+                map_entries.for_each(|fid32, boxed| {
+                    let sub_copy = clone_schema_meta_wire(boxed.view())
+                    if out.submsgs.get_view(fid32) is .Some(existing) {
+                        let merged = clone_schema_meta_wire(existing.view())
+                        merge_schema_meta_wire(mut merged, sub_copy)
+                        let col_err: Option<Error> = try { check_schema_meta_collisions(merged)?; .None } catch { e => .Some(e) }
+                        if col_err is .Some(_) { merged_collision = true }
+                        out.submsgs.insert(fid32, Box.new<SchemaMeta>(move merged))
+                    } else {
+                        out.submsgs.insert(fid32, Box.new<SchemaMeta>(move sub_copy))
+                    }
+                })
+                if merged_collision { fail Error.InvalidSchemaMeta }
+            },
+            _ => {
+                pos = validate_value(data, pos, tag.wire_type, depth + 1u64, mut budget)?
+            },
+        }
+    }
+    check_schema_meta_collisions(out)?
+    out
+}
+
+priv fn clone_schema_meta_wire(src: SchemaMeta) -> SchemaMeta {
+    let out = SchemaMeta.with_name(src.type_name)
+    src.fields.for_each(|k, v| { out.fields.insert(k, v.clone()) })
+    src.submsgs.for_each(|k, boxed| {
+        let child = clone_schema_meta_wire(boxed.view())
+        out.submsgs.insert(k, Box.new<SchemaMeta>(move child))
+    })
+    out
+}
+
+priv fn merge_schema_meta_wire(mut dst: SchemaMeta, src: SchemaMeta) {
+    let tn: [u8] = src.type_name
+    if tn.len() > 0u64 { dst.type_name = src.type_name.clone() }
+    src.fields.for_each(|k, v| { dst.fields.insert(k, v.clone()) })
+    src.submsgs.for_each(|k, boxed| {
+        let sub_copy = clone_schema_meta_wire(boxed.view())
+        if dst.submsgs.get_view(k) is .Some(existing) {
+            let merged = clone_schema_meta_wire(existing.view())
+            merge_schema_meta_wire(mut merged, sub_copy)
+            dst.submsgs.insert(k, Box.new<SchemaMeta>(move merged))
+        } else {
+            dst.submsgs.insert(k, Box.new<SchemaMeta>(move sub_copy))
+        }
+    })
+}
+
+/// Validates a single wire value at `data[pos..]` (strict UTF-8, recursive containers, budget).
+@overflow(wrap)
+pub fn validate_value(data: [u8], pos: u64, wt: u8, depth: u64, mut budget: DecodeBudget) -> u64 fails { Error } {
+    let n: u64 = data.len()
+    match wt {
+        0u8 | 1u8 => {
+            let p: u64 = pos
+            let _ = read_varint(data, mut p)?
+            p
+        },
+        2u8 | 3u8 => pos,
+        4u8 | 6u8 | 8u8 => {
+            if n - pos < 4u64 { fail Error.Truncated }
+            pos + 4u64
+        },
+        5u8 | 7u8 | 9u8 => {
+            if n - pos < 8u64 { fail Error.Truncated }
+            pos + 8u64
+        },
+        10u8 => {
+            let p: u64 = pos
+            let slen: u64 = read_varint(data, mut p)?
+            if slen > n - p { fail Error.Truncated }
+            validate_utf8_slice(data[p..p + slen])?
+            p + slen
+        },
+        11u8 => {
+            let p: u64 = pos
+            let blen: u64 = read_varint(data, mut p)?
+            if blen > n - p { fail Error.Truncated }
+            p + blen
+        },
+        12u8 => {
+            budget.check_depth(depth + 1u64)?
+            let p: u64 = pos
+            let slen: u64 = read_varint(data, mut p)?
+            if slen > n - p { fail Error.Truncated }
+            validate_message_inner(data[p..p + slen], depth + 1u64, mut budget)?
+            p + slen
+        },
+        13u8 => {
+            budget.check_depth(depth + 1u64)?
+            let p: u64 = pos
+            let alen: u64 = read_varint(data, mut p)?
+            if alen > n - p { fail Error.Truncated }
+            let aend: u64 = p + alen
+            if p >= aend { fail Error.Truncated }
+            let elem_wt: u8 = data[p]
+            p += 1u64
+            if !is_valid_container_elem_type(elem_wt) { fail Error.InvalidWireType }
+            let count: u64 = read_varint(data[0u64..aend], mut p)?
+            budget.charge_elements(count)?
+            if elem_wt == WIRE_BOOL_FALSE {
+                if count > aend - p || p + count != aend { fail Error.Truncated }
+                let i: u64 = 0u64
+                while i < count {
+                    if data[p + i] > 1u8 { fail Error.InvalidWireType }
+                    i += 1u64
+                }
+                return aend
+            }
+            if elem_wt == WIRE_FIXED32 || elem_wt == WIRE_SFIXED32 || elem_wt == WIRE_FLOAT32 {
+                if count > (aend - p) >> 2u64 { fail Error.Truncated }
+                if p + (count << 2u64) != aend { fail Error.Truncated }
+                return aend
+            }
+            if elem_wt == WIRE_FIXED64 || elem_wt == WIRE_SFIXED64 || elem_wt == WIRE_FLOAT64 {
+                if count > (aend - p) >> 3u64 { fail Error.Truncated }
+                if p + (count << 3u64) != aend { fail Error.Truncated }
+                return aend
+            }
+            let elem_depth: u64 = depth + 1u64
+            let i: u64 = 0u64
+            while i < count {
+                p = validate_value(data[0u64..aend], p, elem_wt, elem_depth, mut budget)?
+                i += 1u64
+            }
+            if p != aend { fail Error.Truncated }
+            aend
+        },
+        14u8 => {
+            budget.check_depth(depth + 1u64)?
+            let p: u64 = pos
+            let mlen: u64 = read_varint(data, mut p)?
+            if mlen > n - p { fail Error.Truncated }
+            let mend: u64 = p + mlen
+            if mend - p < 2u64 { fail Error.Truncated }
+            let key_wt: u8 = data[p]
+            let val_wt: u8 = data[p + 1u64]
+            p += 2u64
+            if !is_valid_map_key_type(key_wt) { fail Error.InvalidMapKeyType }
+            if !is_valid_container_elem_type(val_wt) { fail Error.InvalidWireType }
+            let count: u64 = read_varint(data[0u64..mend], mut p)?
+            budget.charge_elements(count)?
+            let elem_depth: u64 = depth + 1u64
+            let i: u64 = 0u64
+            while i < count {
+                p = validate_map_scalar_or_value(data[0u64..mend], p, key_wt, elem_depth, mut budget)?
+                p = validate_map_scalar_or_value(data[0u64..mend], p, val_wt, elem_depth, mut budget)?
+                i += 1u64
+            }
+            if p != mend { fail Error.Truncated }
+            mend
+        },
+        15u8 => {
+            let p: u64 = pos
+            let elen: u64 = read_varint(data, mut p)?
+            if elen < 1u64 || elen > n - p { fail Error.Truncated }
+            p + elen
+        },
+        _ => fail Error.InvalidWireType,
+    }
+}
+
+/// Validates a map key or value element (note: inside WireMap, booleans occupy 1 byte `0`/`1`).
+@inline(always)
+@overflow(wrap)
+priv fn validate_map_scalar_or_value(data: [u8], pos: u64, wt: u8, depth: u64, mut budget: DecodeBudget) -> u64 fails { Error } {
+    if wt == WIRE_BOOL_FALSE || wt == WIRE_BOOL_TRUE {
+        if pos >= data.len() { fail Error.Truncated }
+        let b: u8 = data[pos]
+        if b > 1u8 { fail Error.InvalidWireType }
+        return pos + 1u64
+    }
+    validate_value(data, pos, wt, depth, mut budget)?
+}
+
+/// Recursively validates an OmniBuf message buffer (including Field #0 and every repeated segment).
+@overflow(wrap)
+pub fn validate_message_inner(data: [u8], depth: u64, mut budget: DecodeBudget) fails { Error } {
+    budget.check_depth(depth)?
+    let pos: u64 = 0u64
+    let n: u64 = data.len()
+    while pos < n {
+        let tag: Tag = read_tag(data, mut pos)?
+        budget.charge_elements(1u64)?
+        if tag.field_num == 0u32 {
+            let slen: u64 = read_varint(data, mut pos)?
+            if slen > n - pos { fail Error.Truncated }
+            validate_schema_meta(data[pos..pos + slen], depth + 1u64, mut budget)?
+            pos += slen
+        } else {
+            pos = validate_value(data, pos, tag.wire_type, depth, mut budget)?
+        }
+    }
+}
+
+/// Top-level strict validator for an OmniBuf message packet.
+pub fn validate_message(data: [u8], opts: DecodeOptions) fails { Error } {
+    if data.len() > opts.max_message_bytes {
+        fail Error.MessageTooLarge
+    }
+    let budget = DecodeBudget.from_options(opts)
+    validate_message_inner(data, 0u64, mut budget)?
+}

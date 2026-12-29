@@ -1,0 +1,918 @@
+/// Tier 3 schema-less Blind packet decoder and canonical JSON emitter for OmniBuf v1.
+/// Performs a Field #0 SchemaMeta pre-scan so trailing metadata resolves earlier fields,
+/// enforces Spec section 2 wire shape consistency across concatenated segments, and emits
+/// canonical JSON with exact 64-bit integers, RFC 8785 / ES6 floats, Base64 bytes, and
+/// UTF-8 sorted object keys.
+namespace omnibuf
+
+// ============================================================================
+// Dynamic Blind AST
+// ============================================================================
+
+pub enum BlindValue {
+    Bool(bool)
+    Uint(u64)
+    Int(i64)
+    Float32(f32)
+    Float64(f64)
+    String(str)
+    Bytes(Vec<u8>)
+    Array(Vec<BlindValue>)
+    Object(BlindObject)
+}
+
+pub struct BlindObject {
+    pub fields: Map<str, BlindValue> = Map.new<str, BlindValue>()
+}
+
+pub fn BlindObject.empty() -> BlindObject {
+    BlindObject { fields: Map.new<str, BlindValue>() }
+}
+
+pub fn BlindObject.len(o: BlindObject) -> u64 {
+    o.fields.len()
+}
+
+pub fn BlindObject.put(mut o: BlindObject, key: str, move val: BlindValue) {
+    o.fields.insert(key.clone(), move val)
+}
+
+// ============================================================================
+// Wire Shape Consistency Checking (Spec Section 2)
+// ============================================================================
+
+/// Recursive wire shape descriptor for Spec section 2 multi-segment consistency.
+priv struct ShapeSummary {
+    wt: u8
+    key_wt: u8
+    any_elem: bool
+    elem: Vec<ShapeSummary>
+}
+
+priv fn ShapeSummary.leaf(wt: u8) -> ShapeSummary {
+    ShapeSummary { wt: canonical_wt(wt), key_wt: 0u8, any_elem: false, elem: Vec.new<ShapeSummary>() }
+}
+
+priv fn ShapeSummary.clone_deep(s: ShapeSummary) -> ShapeSummary {
+    let out = Vec.with_capacity<ShapeSummary>(s.elem.len())
+    let i: u64 = 0u64
+    while i < s.elem.len() {
+        out.push(ShapeSummary.clone_deep(s.elem[i]))
+        i += 1u64
+    }
+    ShapeSummary { wt: s.wt, key_wt: s.key_wt, any_elem: s.any_elem, elem: move out }
+}
+
+@inline(always)
+priv fn canonical_wt(wt: u8) -> u8 {
+    if wt == WIRE_BOOL_TRUE { WIRE_BOOL_FALSE } else { wt }
+}
+
+priv fn shapes_compatible(a: ShapeSummary, b: ShapeSummary) -> bool {
+    let wa: u8 = canonical_wt(a.wt)
+    let wb: u8 = canonical_wt(b.wt)
+    if wa != wb { return false }
+    if wa == WIRE_ARRAY {
+        if a.any_elem || b.any_elem { return true }
+        if a.elem.len() > 0u64 && b.elem.len() > 0u64 {
+            return shapes_compatible(a.elem[0u64], b.elem[0u64])
+        }
+        return true
+    }
+    if wa == WIRE_MAP {
+        if canonical_wt(a.key_wt) != canonical_wt(b.key_wt) { return false }
+        if a.any_elem || b.any_elem { return true }
+        if a.elem.len() > 0u64 && b.elem.len() > 0u64 {
+            return shapes_compatible(a.elem[0u64], b.elem[0u64])
+        }
+        return true
+    }
+    true
+}
+
+priv fn merge_shape(a: ShapeSummary, b: ShapeSummary) -> ShapeSummary {
+    if a.any_elem && !b.any_elem { return ShapeSummary.clone_deep(b) }
+    if a.elem.len() == 0u64 && b.elem.len() > 0u64 { return ShapeSummary.clone_deep(b) }
+    if a.elem.len() > 0u64 && b.elem.len() > 0u64 {
+        let child = merge_shape(a.elem[0u64], b.elem[0u64])
+        let ev = Vec.with_capacity<ShapeSummary>(1u64)
+        ev.push(move child)
+        return ShapeSummary { wt: a.wt, key_wt: a.key_wt, any_elem: false, elem: move ev }
+    }
+    ShapeSummary.clone_deep(a)
+}
+
+// ============================================================================
+// Field #0 SchemaMeta Merging & Lookup
+// ============================================================================
+
+priv fn merge_schema_meta(mut dst: SchemaMeta, src: SchemaMeta) {
+    let tn: [u8] = src.type_name
+    if tn.len() > 0u64 {
+        dst.type_name = src.type_name.clone()
+    }
+    src.fields.for_each(|k, v| {
+        dst.fields.insert(k, v.clone())
+    })
+    src.submsgs.for_each(|k, boxed| {
+        let sub_copy = clone_schema_meta(boxed.view())
+        if dst.submsgs.get_view(k) is .Some(existing) {
+            let merged = clone_schema_meta(existing.view())
+            merge_schema_meta(mut merged, sub_copy)
+            dst.submsgs.insert(k, Box.new<SchemaMeta>(move merged))
+        } else {
+            dst.submsgs.insert(k, Box.new<SchemaMeta>(move sub_copy))
+        }
+    })
+}
+
+priv fn clone_schema_meta(src: SchemaMeta) -> SchemaMeta {
+    let out = SchemaMeta.with_name(src.type_name)
+    src.fields.for_each(|k, v| {
+        out.fields.insert(k, v.clone())
+    })
+    src.submsgs.for_each(|k, boxed| {
+        let child = clone_schema_meta(boxed.view())
+        out.submsgs.insert(k, Box.new<SchemaMeta>(move child))
+    })
+    out
+}
+
+priv fn resolve_field_name(schema: SchemaMeta, field_num: u32) -> str {
+    if schema.fields.get_view(field_num) is .Some(name) {
+        let nb: [u8] = name
+        if nb.len() > 0u64 {
+            return name.to_owned()
+        }
+    }
+    format_field_fallback(field_num)
+}
+
+priv fn format_field_fallback(field_num: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    b.push_str("field_")
+    push_u64_dec(mut b, field_num.to_u64())
+    try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "field_0" }
+}
+
+// ============================================================================
+// Blind Decoder
+// ============================================================================
+
+/// Decodes any OmniBuf packet without a compile-time schema using standard limits.
+pub fn decode_blind(packet: [u8]) -> BlindObject fails { Error } {
+    decode_blind_with_options(packet, DecodeOptions.standard())?
+}
+
+/// Decodes any OmniBuf packet without a compile-time schema using explicit `DecodeOptions`.
+pub fn decode_blind_with_options(packet: [u8], opts: DecodeOptions) -> BlindObject fails { Error } {
+    if packet.len() > opts.max_message_bytes {
+        fail Error.MessageTooLarge
+    }
+    let budget = DecodeBudget.from_options(opts)
+    let empty = SchemaMeta.empty()
+    decode_blind_inner(packet, empty, 0u64, mut budget)?
+}
+
+@overflow(wrap)
+priv fn decode_blind_inner(
+    data: [u8],
+    inherited: SchemaMeta,
+    depth: u64,
+    mut budget: DecodeBudget,
+) -> BlindObject fails { Error } {
+    budget.check_depth(depth)?
+    if data.len() == 0u64 {
+        return BlindObject.empty()
+    }
+
+    // Pass 1: Pre-scan all Field #0 blocks so trailing metadata resolves earlier fields.
+    let active_schema = clone_schema_meta(inherited)
+    let scan: u64 = 0u64
+    let n: u64 = data.len()
+    while scan < n {
+        let tag: Tag = read_tag(data, mut scan)?
+        if tag.field_num == 0u32 {
+            let slen: u64 = read_varint(data, mut scan)?
+            if slen > n - scan { fail Error.Truncated }
+            let block = decode_schema_meta(data[scan..scan + slen], depth + 1u64, mut budget)?
+            merge_schema_meta(mut active_schema, block)
+            check_schema_meta_collisions(active_schema)?
+            scan += slen
+        } else {
+            scan = hop_value(data, scan, tag.wire_type)?
+        }
+    }
+
+    // Pass 2: Decode fields with shape consistency tracking and submsg segment accumulation.
+    let out = BlindObject.empty()
+    let shapes = Map.new<u32, ShapeSummary>()
+    let submsg_segs = Map.new<u32, Vec<u8>>()
+    let submsg_order = Vec.new<u32>()
+
+    let pos: u64 = 0u64
+    while pos < n {
+        let tag: Tag = read_tag(data, mut pos)?
+        budget.charge_elements(1u64)?
+        if tag.field_num == 0u32 {
+            let slen: u64 = read_varint(data, mut pos)?
+            if slen > n - pos { fail Error.Truncated }
+            pos += slen
+            continue
+        }
+
+        let fnum: u32 = tag.field_num
+        let wt: u8 = tag.wire_type
+        let fname: str = resolve_field_name(active_schema, fnum)
+
+        if wt == WIRE_SUBMSG {
+            budget.check_depth(depth + 1u64)?
+            let cur_shape = ShapeSummary.leaf(WIRE_SUBMSG)
+            if shapes.get_view(fnum) is .Some(prev) {
+                if !shapes_compatible(prev, cur_shape) { fail Error.WireTypeMismatch }
+            } else {
+                shapes.insert(fnum, move cur_shape)
+                submsg_order.push(fnum)
+            }
+            let slen: u64 = read_varint(data, mut pos)?
+            if slen > n - pos { fail Error.Truncated }
+            let seg = data[pos..pos + slen]
+            // Validate every segment individually per Spec section 2 before merging!
+            validate_message_inner(seg, depth + 1u64, mut budget)?
+            budget.charge_alloc(slen)?
+            if submsg_segs.get_view(fnum) is .Some(existing) {
+                let combined = Vec.with_capacity<u8>(existing.len() + slen)
+                combined.push_bytes(existing.view_of())
+                combined.push_bytes(seg)
+                submsg_segs.insert(fnum, move combined)
+            } else {
+                let buf = Vec.with_capacity<u8>(slen)
+                buf.push_bytes(seg)
+                submsg_segs.insert(fnum, move buf)
+            }
+            pos += slen
+            continue
+        }
+
+        let child_schema: SchemaMeta = if active_schema.submsgs.get_view(fnum) is .Some(boxed) {
+            clone_schema_meta(boxed.view())
+        } else {
+            SchemaMeta.empty()
+        }
+
+        let (val, cur_shape) = decode_blind_value(data, mut pos, wt, child_schema, depth, mut budget)?
+        if shapes.get_view(fnum) is .Some(prev) {
+            if !shapes_compatible(prev, cur_shape) { fail Error.WireTypeMismatch }
+            let merged_sh = merge_shape(prev, cur_shape)
+            shapes.insert(fnum, move merged_sh)
+        } else {
+            shapes.insert(fnum, move cur_shape)
+        }
+
+        // Merge repeated arrays / maps or replace scalar (last-write-wins).
+        if wt == WIRE_ARRAY {
+            if out.fields.remove(fname) is .Some(prev_val) {
+                match move prev_val {
+                    .Array(prev_arr) => {
+                        match move val {
+                            .Array(new_arr) => {
+                                let merged = prev_arr
+                                for item in move new_arr {
+                                    merged.push(move item)
+                                }
+                                out.put(fname, .Array(move merged))
+                            },
+                            other => out.put(fname, move other),
+                        }
+                    },
+                    _ => out.put(fname, move val),
+                }
+            } else {
+                out.put(fname, move val)
+            }
+        } else if wt == WIRE_MAP {
+            if out.fields.remove(fname) is .Some(prev_val) {
+                match move prev_val {
+                    .Object(prev_obj) => {
+                        match move val {
+                            .Object(new_obj) => {
+                                let merged = prev_obj
+                                let entries = new_obj.fields.into_entries()
+                                for entry in move entries {
+                                    match move entry {
+                                        (ek, ev) => merged.put(ek, move ev),
+                                    }
+                                }
+                                out.put(fname, .Object(move merged))
+                            },
+                            other => out.put(fname, move other),
+                        }
+                    },
+                    _ => out.put(fname, move val),
+                }
+            } else {
+                out.put(fname, move val)
+            }
+        } else {
+            out.put(fname, move val)
+        }
+    }
+
+    // Decode accumulated submessages using any inherited child SchemaMeta.
+    let si: u64 = 0u64
+    while si < submsg_order.len() {
+        let fnum: u32 = submsg_order[si]
+        let fname: str = resolve_field_name(active_schema, fnum)
+        let child_schema: SchemaMeta = if active_schema.submsgs.get_view(fnum) is .Some(boxed) {
+            clone_schema_meta(boxed.view())
+        } else {
+            SchemaMeta.empty()
+        }
+        if submsg_segs.get_view(fnum) is .Some(seg_bytes) {
+            let sub_obj = decode_blind_inner(seg_bytes.view_of(), child_schema, depth + 1u64, mut budget)?
+            out.put(fname, .Object(move sub_obj))
+        }
+        si += 1u64
+    }
+
+    out
+}
+
+@overflow(wrap)
+priv fn decode_blind_value(
+    data: [u8],
+    mut pos: u64,
+    wt: u8,
+    child_schema: SchemaMeta,
+    depth: u64,
+    mut budget: DecodeBudget,
+) -> (BlindValue, ShapeSummary) fails { Error } {
+    let n: u64 = data.len()
+    match wt {
+        0u8 => {
+            let v: u64 = read_varint(data, mut pos)?
+            (.Uint(v), ShapeSummary.leaf(WIRE_UINT))
+        },
+        1u8 => {
+            let v: i64 = zigzag_decode_i64(read_varint(data, mut pos)?)
+            (.Int(v), ShapeSummary.leaf(WIRE_SINT))
+        },
+        2u8 => (.Bool(false), ShapeSummary.leaf(WIRE_BOOL_FALSE)),
+        3u8 => (.Bool(true), ShapeSummary.leaf(WIRE_BOOL_FALSE)),
+        4u8 => {
+            if n - pos < 4u64 { fail Error.Truncated }
+            let v: u64 = std.bytes.load_u32_le(data, pos).to_u64()
+            pos += 4u64
+            (.Uint(v), ShapeSummary.leaf(WIRE_FIXED32))
+        },
+        5u8 => {
+            if n - pos < 8u64 { fail Error.Truncated }
+            let v: u64 = std.bytes.load_u64_le(data, pos)
+            pos += 8u64
+            (.Uint(v), ShapeSummary.leaf(WIRE_FIXED64))
+        },
+        6u8 => {
+            if n - pos < 4u64 { fail Error.Truncated }
+            let v: i64 = std.bytes.load_u32_le(data, pos).to_i32().to_i64()
+            pos += 4u64
+            (.Int(v), ShapeSummary.leaf(WIRE_SFIXED32))
+        },
+        7u8 => {
+            if n - pos < 8u64 { fail Error.Truncated }
+            let v: i64 = std.bytes.load_u64_le(data, pos).to_i64()
+            pos += 8u64
+            (.Int(v), ShapeSummary.leaf(WIRE_SFIXED64))
+        },
+        8u8 => {
+            if n - pos < 4u64 { fail Error.Truncated }
+            let v: f32 = std.f32.from_bits(std.bytes.load_u32_le(data, pos))
+            pos += 4u64
+            (.Float32(v), ShapeSummary.leaf(WIRE_FLOAT32))
+        },
+        9u8 => {
+            if n - pos < 8u64 { fail Error.Truncated }
+            let v: f64 = std.f64.from_bits(std.bytes.load_u64_le(data, pos))
+            pos += 8u64
+            (.Float64(v), ShapeSummary.leaf(WIRE_FLOAT64))
+        },
+        10u8 => {
+            let slen: u64 = read_varint(data, mut pos)?
+            if slen > n - pos { fail Error.Truncated }
+            budget.charge_alloc(slen)?
+            let s = try { std.bytes.to_str(data[pos..pos + slen])? } catch { std.Malformed { .. } => fail Error.InvalidUtf8 }
+            pos += slen
+            (.String(s), ShapeSummary.leaf(WIRE_STRING))
+        },
+        11u8 => {
+            let blen: u64 = read_varint(data, mut pos)?
+            if blen > n - pos { fail Error.Truncated }
+            budget.charge_alloc(blen)?
+            let out = Vec.with_capacity<u8>(bounded_reserve(blen))
+            if blen > 0u64 { out.push_bytes(data[pos..pos + blen]) }
+            pos += blen
+            (.Bytes(move out), ShapeSummary.leaf(WIRE_BYTES))
+        },
+        12u8 => {
+            budget.check_depth(depth + 1u64)?
+            let slen: u64 = read_varint(data, mut pos)?
+            if slen > n - pos { fail Error.Truncated }
+            let sub = decode_blind_inner(data[pos..pos + slen], child_schema, depth + 1u64, mut budget)?
+            pos += slen
+            (.Object(move sub), ShapeSummary.leaf(WIRE_SUBMSG))
+        },
+        13u8 => {
+            budget.check_depth(depth + 1u64)?
+            let alen: u64 = read_varint(data, mut pos)?
+            if alen > n - pos { fail Error.Truncated }
+            let aend: u64 = pos + alen
+            if pos >= aend { fail Error.Truncated }
+            let elem_wt: u8 = data[pos]
+            pos += 1u64
+            if !is_valid_container_elem_type(elem_wt) { fail Error.InvalidWireType }
+            let count: u64 = read_varint(data[0u64..aend], mut pos)?
+            budget.charge_elements(count)?
+            let arr = Vec.with_capacity<BlindValue>(bounded_reserve(count))
+            if elem_wt == WIRE_BOOL_FALSE {
+                if count > aend - pos || pos + count != aend { fail Error.Truncated }
+                let i: u64 = 0u64
+                while i < count {
+                    let b: u8 = data[pos + i]
+                    if b > 1u8 { fail Error.InvalidWireType }
+                    arr.push(.Bool(b == 1u8))
+                    i += 1u64
+                }
+                pos = aend
+                let ev = Vec.with_capacity<ShapeSummary>(1u64)
+                ev.push(ShapeSummary.leaf(WIRE_BOOL_FALSE))
+                return (.Array(move arr), ShapeSummary { wt: WIRE_ARRAY, key_wt: 0u8, any_elem: false, elem: move ev })
+            }
+            let merged_elem: Vec<ShapeSummary> = Vec.new<ShapeSummary>()
+            let i: u64 = 0u64
+            while i < count {
+                let elem_schema = clone_schema_meta(child_schema)
+                let (ev, esh) = decode_blind_value(data[0u64..aend], mut pos, elem_wt, elem_schema, depth + 1u64, mut budget)?
+                if merged_elem.len() > 0u64 {
+                    if !shapes_compatible(merged_elem[0u64], esh) { fail Error.WireTypeMismatch }
+                    let m = merge_shape(merged_elem[0u64], esh)
+                    merged_elem.clear()
+                    merged_elem.push(move m)
+                } else {
+                    merged_elem.push(move esh)
+                }
+                arr.push(move ev)
+                i += 1u64
+            }
+            if pos != aend { fail Error.Truncated }
+            if merged_elem.len() == 0u64 {
+                if elem_wt == WIRE_ARRAY || elem_wt == WIRE_MAP {
+                    let inner = ShapeSummary { wt: elem_wt, key_wt: 0u8, any_elem: true, elem: Vec.new<ShapeSummary>() }
+                    merged_elem.push(move inner)
+                } else {
+                    merged_elem.push(ShapeSummary.leaf(elem_wt))
+                }
+            }
+            (.Array(move arr), ShapeSummary { wt: WIRE_ARRAY, key_wt: 0u8, any_elem: false, elem: move merged_elem })
+        },
+        14u8 => {
+            budget.check_depth(depth + 1u64)?
+            let mlen: u64 = read_varint(data, mut pos)?
+            if mlen > n - pos { fail Error.Truncated }
+            let mend: u64 = pos + mlen
+            if mend - pos < 2u64 { fail Error.Truncated }
+            let key_wt: u8 = data[pos]
+            let val_wt: u8 = data[pos + 1u64]
+            pos += 2u64
+            if !is_valid_map_key_type(key_wt) { fail Error.InvalidMapKeyType }
+            if !is_valid_container_elem_type(val_wt) { fail Error.InvalidWireType }
+            let count: u64 = read_varint(data[0u64..mend], mut pos)?
+            budget.charge_elements(count)?
+            let obj = BlindObject.empty()
+            let merged_val: Vec<ShapeSummary> = Vec.new<ShapeSummary>()
+            let i: u64 = 0u64
+            while i < count {
+                let kstr: str = decode_blind_map_key(data[0u64..mend], mut pos, key_wt, mut budget)?
+                let val_schema = clone_schema_meta(child_schema)
+                let (ev, vsh) = if val_wt == WIRE_BOOL_FALSE {
+                    if pos >= mend { fail Error.Truncated }
+                    let bb: u8 = data[pos]
+                    if bb > 1u8 { fail Error.InvalidWireType }
+                    pos += 1u64
+                    (BlindValue.Bool(bb == 1u8), ShapeSummary.leaf(WIRE_BOOL_FALSE))
+                } else {
+                    decode_blind_value(data[0u64..mend], mut pos, val_wt, val_schema, depth + 1u64, mut budget)?
+                }
+                if merged_val.len() > 0u64 {
+                    if !shapes_compatible(merged_val[0u64], vsh) { fail Error.WireTypeMismatch }
+                    let m = merge_shape(merged_val[0u64], vsh)
+                    merged_val.clear()
+                    merged_val.push(move m)
+                } else {
+                    merged_val.push(move vsh)
+                }
+                obj.put(kstr, move ev)
+                i += 1u64
+            }
+            if pos != mend { fail Error.Truncated }
+            if merged_val.len() == 0u64 {
+                if val_wt == WIRE_ARRAY || val_wt == WIRE_MAP {
+                    let inner = ShapeSummary { wt: val_wt, key_wt: 0u8, any_elem: true, elem: Vec.new<ShapeSummary>() }
+                    merged_val.push(move inner)
+                } else {
+                    merged_val.push(ShapeSummary.leaf(val_wt))
+                }
+            }
+            (.Object(move obj), ShapeSummary { wt: WIRE_MAP, key_wt, any_elem: false, elem: move merged_val })
+        },
+        15u8 => {
+            let elen: u64 = read_varint(data, mut pos)?
+            if elen < 1u64 || elen > n - pos { fail Error.Truncated }
+            let eend: u64 = pos + elen
+            pos += 1u64
+            let payload_len: u64 = eend - pos
+            budget.charge_alloc(payload_len)?
+            let out = Vec.with_capacity<u8>(bounded_reserve(payload_len))
+            if payload_len > 0u64 { out.push_bytes(data[pos..eend]) }
+            pos = eend
+            (.Bytes(move out), ShapeSummary.leaf(WIRE_EXTENDED))
+        },
+        _ => fail Error.InvalidWireType,
+    }
+}
+
+@overflow(wrap)
+priv fn decode_blind_map_key(data: [u8], mut pos: u64, key_wt: u8, mut budget: DecodeBudget) -> str fails { Error } {
+    let n: u64 = data.len()
+    match key_wt {
+        0u8 => {
+            let v: u64 = read_varint(data, mut pos)?
+            u64_to_str(v)
+        },
+        1u8 => {
+            let v: i64 = zigzag_decode_i64(read_varint(data, mut pos)?)
+            i64_to_str(v)
+        },
+        2u8 | 3u8 => {
+            if pos >= n { fail Error.Truncated }
+            let b: u8 = data[pos]
+            if b > 1u8 { fail Error.InvalidWireType }
+            pos += 1u64
+            if b == 1u8 { "true" } else { "false" }
+        },
+        4u8 => {
+            if n - pos < 4u64 { fail Error.Truncated }
+            let v: u64 = std.bytes.load_u32_le(data, pos).to_u64()
+            pos += 4u64
+            u64_to_str(v)
+        },
+        5u8 => {
+            if n - pos < 8u64 { fail Error.Truncated }
+            let v: u64 = std.bytes.load_u64_le(data, pos)
+            pos += 8u64
+            u64_to_str(v)
+        },
+        6u8 => {
+            if n - pos < 4u64 { fail Error.Truncated }
+            let v: i64 = std.bytes.load_u32_le(data, pos).to_i32().to_i64()
+            pos += 4u64
+            i64_to_str(v)
+        },
+        7u8 => {
+            if n - pos < 8u64 { fail Error.Truncated }
+            let v: i64 = std.bytes.load_u64_le(data, pos).to_i64()
+            pos += 8u64
+            i64_to_str(v)
+        },
+        10u8 => {
+            let slen: u64 = read_varint(data, mut pos)?
+            if slen > n - pos { fail Error.Truncated }
+            budget.charge_alloc(slen)?
+            let s = try { std.bytes.to_str(data[pos..pos + slen])? } catch { std.Malformed { .. } => fail Error.InvalidUtf8 }
+            pos += slen
+            s
+        },
+        _ => fail Error.InvalidMapKeyType,
+    }
+}
+
+// ============================================================================
+// Canonical JSON Emitter for BlindObject
+// ============================================================================
+
+/// Decodes any OmniBuf packet without a schema and serializes it as canonical JSON.
+pub fn decode_blind_json(packet: [u8]) -> str fails { Error } {
+    decode_blind_json_with_options(packet, DecodeOptions.standard())?
+}
+
+pub fn decode_blind_json_with_options(packet: [u8], opts: DecodeOptions) -> str fails { Error } {
+    let obj = decode_blind_with_options(packet, opts)?
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let has_non_finite: bool = false
+    write_blind_object_json(obj, mut out, mut has_non_finite)
+    if has_non_finite {
+        fail Error.NonFiniteFloat
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => fail Error.InvalidUtf8 }
+}
+
+priv fn push_u64_dec(mut out: std.bytes.Bytes, v: u64) {
+    if v == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    let tmp: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let x: u64 = v
+    while x > 0u64 {
+        tmp[n] = (48u64 + (x % 10u64)).to_u8()
+        x = x / 10u64
+        n += 1u64
+    }
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(tmp[i])
+    }
+}
+
+@overflow(wrap)
+priv fn push_i64_dec(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(45u8)
+        let mag: u64 = (0u64 - v.to_u64())
+        push_u64_dec(mut out, mag)
+    } else {
+        push_u64_dec(mut out, v.to_u64())
+    }
+}
+
+priv fn u64_to_str(v: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    push_u64_dec(mut b, v)
+    try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "0" }
+}
+
+priv fn i64_to_str(v: i64) -> str {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    push_i64_dec(mut b, v)
+    try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "0" }
+}
+
+priv const HEX_DIGITS: [u8; 16] = [48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8]
+priv const B64_TABLE: [u8; 64] = [
+    65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 75u8, 76u8, 77u8, 78u8, 79u8, 80u8,
+    81u8, 82u8, 83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8, 90u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    103u8, 104u8, 105u8, 106u8, 107u8, 108u8, 109u8, 110u8, 111u8, 112u8, 113u8, 114u8, 115u8, 116u8, 117u8, 118u8,
+    119u8, 120u8, 121u8, 122u8, 48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 43u8, 47u8,
+]
+
+priv fn write_json_str(mut out: std.bytes.Bytes, s: str) {
+    let bytes: [u8] = s
+    out.push_byte(34u8)
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let c: u8 = bytes[i]
+        match c {
+            34u8 => out.push_str("\\\""),
+            92u8 => out.push_str("\\\\"),
+            8u8 => out.push_str("\\b"),
+            12u8 => out.push_str("\\f"),
+            10u8 => out.push_str("\\n"),
+            13u8 => out.push_str("\\r"),
+            9u8 => out.push_str("\\t"),
+            _ => {
+                if c < 32u8 {
+                    out.push_str("\\u00")
+                    out.push_byte(HEX_DIGITS[((c >> 4u8) & 15u8).to_u64()])
+                    out.push_byte(HEX_DIGITS[(c & 15u8).to_u64()])
+                } else {
+                    out.push_byte(c)
+                }
+            },
+        }
+        i += 1u64
+    }
+    out.push_byte(34u8)
+}
+
+@overflow(wrap)
+priv fn write_json_base64(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_byte(34u8)
+    let n: u64 = data.len()
+    let i: u64 = 0u64
+    while i + 3u64 <= n {
+        let b0: u32 = data[i].to_u32()
+        let b1: u32 = data[i + 1u64].to_u32()
+        let b2: u32 = data[i + 2u64].to_u32()
+        let triple: u32 = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push_byte(B64_TABLE[((triple >> 18u32) & 63u32).to_u64()])
+        out.push_byte(B64_TABLE[((triple >> 12u32) & 63u32).to_u64()])
+        out.push_byte(B64_TABLE[((triple >> 6u32) & 63u32).to_u64()])
+        out.push_byte(B64_TABLE[(triple & 63u32).to_u64()])
+        i += 3u64
+    }
+    let rem: u64 = n - i
+    if rem == 1u64 {
+        let b0: u32 = data[i].to_u32()
+        out.push_byte(B64_TABLE[((b0 >> 2u32) & 63u32).to_u64()])
+        out.push_byte(B64_TABLE[((b0 << 4u32) & 63u32).to_u64()])
+        out.push_byte(61u8)
+        out.push_byte(61u8)
+    } else if rem == 2u64 {
+        let b0: u32 = data[i].to_u32()
+        let b1: u32 = data[i + 1u64].to_u32()
+        out.push_byte(B64_TABLE[((b0 >> 2u32) & 63u32).to_u64()])
+        out.push_byte(B64_TABLE[(((b0 << 4u32) | (b1 >> 4u32)) & 63u32).to_u64()])
+        out.push_byte(B64_TABLE[((b1 << 2u32) & 63u32).to_u64()])
+        out.push_byte(61u8)
+    }
+    out.push_byte(34u8)
+}
+
+/// Re-formats a shortest float string into ES6/RFC 8785 canonical form
+/// (decimal notation for exponents in `-6..=20`, scientific otherwise).
+priv fn write_canonical_float_str(raw: str, mut out: std.bytes.Bytes) {
+    let bytes: [u8] = raw
+    let n: u64 = bytes.len()
+    let e_idx: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        if bytes[i] == 101u8 || bytes[i] == 69u8 {
+            e_idx = i
+            break
+        }
+        i += 1u64
+    }
+    if e_idx == n {
+        out.push_bytes(bytes)
+        return
+    }
+    let start: u64 = 0u64
+    let is_neg: bool = false
+    if n > 0u64 && bytes[0u64] == 45u8 {
+        is_neg = true
+        start = 1u64
+    }
+    // Parse exponent after 'e'/'E'
+    let exp_pos: u64 = e_idx + 1u64
+    let exp_neg: bool = false
+    if exp_pos < n && bytes[exp_pos] == 45u8 {
+        exp_neg = true
+        exp_pos += 1u64
+    } else if exp_pos < n && bytes[exp_pos] == 43u8 {
+        exp_pos += 1u64
+    }
+    let exp_mag: i64 = 0i64
+    while exp_pos < n {
+        exp_mag = exp_mag * 10i64 + (bytes[exp_pos] - 48u8).to_i64()
+        exp_pos += 1u64
+    }
+    let raw_exp: i64 = if exp_neg { -exp_mag } else { exp_mag }
+
+    let digits: [u8; 32] = [0u8; 32]
+    let dlen: u64 = 0u64
+    let dot_pos: u64 = e_idx - start
+    let m: u64 = start
+    while m < e_idx {
+        let ch: u8 = bytes[m]
+        if ch == 46u8 {
+            dot_pos = m - start
+        } else if dlen < 32u64 {
+            digits[dlen] = ch
+            dlen += 1u64
+        }
+        m += 1u64
+    }
+    let lead: u64 = 0u64
+    while lead < dlen && digits[lead] == 48u8 { lead += 1u64 }
+    let sci_exp: i64 = raw_exp + dot_pos.to_i64() - lead.to_i64() - 1i64
+    let end: u64 = dlen
+    while end > lead + 1u64 && digits[end - 1u64] == 48u8 { end -= 1u64 }
+    let sig_len: u64 = end - lead
+
+    if is_neg { out.push_byte(45u8) }
+    if sci_exp >= -6i64 && sci_exp <= 20i64 {
+        let point_pos: i64 = sci_exp + 1i64
+        if point_pos <= 0i64 {
+            out.push_str("0.")
+            let zeros: u64 = (-point_pos).to_u64()
+            let z: u64 = 0u64
+            while z < zeros { out.push_byte(48u8); z += 1u64 }
+            let k: u64 = 0u64
+            while k < sig_len { out.push_byte(digits[lead + k]); k += 1u64 }
+        } else if point_pos.to_u64() >= sig_len {
+            let k: u64 = 0u64
+            while k < sig_len { out.push_byte(digits[lead + k]); k += 1u64 }
+            let zeros: u64 = point_pos.to_u64() - sig_len
+            let z: u64 = 0u64
+            while z < zeros { out.push_byte(48u8); z += 1u64 }
+        } else {
+            let pp: u64 = point_pos.to_u64()
+            let k: u64 = 0u64
+            while k < pp { out.push_byte(digits[lead + k]); k += 1u64 }
+            out.push_byte(46u8)
+            while k < sig_len { out.push_byte(digits[lead + k]); k += 1u64 }
+        }
+    } else {
+        out.push_byte(digits[lead])
+        if sig_len > 1u64 {
+            out.push_byte(46u8)
+            let k: u64 = 1u64
+            while k < sig_len { out.push_byte(digits[lead + k]); k += 1u64 }
+        }
+        if sci_exp >= 0i64 {
+            out.push_str("e+")
+            push_u64_dec(mut out, sci_exp.to_u64())
+        } else {
+            out.push_byte(101u8)
+            push_i64_dec(mut out, sci_exp)
+        }
+    }
+}
+
+priv fn write_blind_f32_json(v: f32, mut out: std.bytes.Bytes, mut has_non_finite: bool) {
+    let bits: u32 = v.to_bits()
+    if (bits & 0x7F80_0000u32) == 0x7F80_0000u32 {
+        has_non_finite = true
+        out.push_str("null")
+        return
+    }
+    if bits == 0x8000_0000u32 {
+        out.push_str("-0")
+        return
+    }
+    if bits == 0u32 {
+        out.push_str("0")
+        return
+    }
+    let s: str = std.json.encode<f32>(v)
+    write_canonical_float_str(s, mut out)
+}
+
+priv fn write_blind_f64_json(v: f64, mut out: std.bytes.Bytes, mut has_non_finite: bool) {
+    let bits: u64 = v.to_bits()
+    if (bits & 0x7FF0_0000_0000_0000u64) == 0x7FF0_0000_0000_0000u64 {
+        has_non_finite = true
+        out.push_str("null")
+        return
+    }
+    if bits == 0x8000_0000_0000_0000u64 {
+        out.push_str("-0")
+        return
+    }
+    if bits == 0u64 {
+        out.push_str("0")
+        return
+    }
+    let s: str = std.json.encode<f64>(v)
+    write_canonical_float_str(s, mut out)
+}
+
+priv fn write_blind_value_json(v: BlindValue, mut out: std.bytes.Bytes, mut has_non_finite: bool) {
+    match v {
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Uint(u) => push_u64_dec(mut out, u),
+        .Int(i) => push_i64_dec(mut out, i),
+        .Float32(f) => write_blind_f32_json(f, mut out, mut has_non_finite),
+        .Float64(f) => write_blind_f64_json(f, mut out, mut has_non_finite),
+        .String(s) => write_json_str(mut out, s),
+        .Bytes(b) => write_json_base64(mut out, b.view_of()),
+        .Array(arr) => {
+            out.push_byte(91u8)
+            let i: u64 = 0u64
+            while i < arr.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                write_blind_value_json(arr[i], mut out, mut has_non_finite)
+                i += 1u64
+            }
+            out.push_byte(93u8)
+        },
+        .Object(obj) => write_blind_object_json(obj, mut out, mut has_non_finite),
+    }
+}
+
+priv fn write_blind_object_json(obj: BlindObject, mut out: std.bytes.Bytes, mut has_non_finite: bool) {
+    if obj.fields.len() == 0u64 {
+        out.push_str("{}")
+        return
+    }
+    let keys = Vec.with_capacity<str>(obj.fields.len())
+    obj.fields.for_each(|k, _v| { keys.push(k.clone()) })
+    std.slice.sort_by<str>(mut keys.view_of_mut(), |a, b| {
+        let ab: [u8] = a
+        let bb: [u8] = b
+        std.bytes.cmp(ab, bb)
+    })
+    out.push_byte(123u8)
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let k: str = keys[i]
+        write_json_str(mut out, k)
+        out.push_byte(58u8)
+        if obj.fields.get_view(k) is .Some(v) {
+            write_blind_value_json(v, mut out, mut has_non_finite)
+        }
+        i += 1u64
+    }
+    out.push_byte(125u8)
+}

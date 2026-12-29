@@ -1,0 +1,163 @@
+{
+  "language": "blood",
+  "runtime": "Blood 0.0.26 (-O3)",
+  "platform": "darwin",
+  "arch": "arm64",
+  "cpu": "Apple M1 Pro",
+  "workload": "PeerUpdate",
+  "categories": [
+    {
+      "id": "encode",
+      "title": "Full Message Encode Speed",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (Blood)",
+          "nsPerOp": 93,
+          "opsPerSec": 10810810,
+          "wireBytes": 358,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "Protobuf (pkg/proto)",
+          "nsPerOp": 109,
+          "opsPerSec": 9157509,
+          "wireBytes": 341
+        },
+        {
+          "name": "JSON (std.json)",
+          "nsPerOp": 617,
+          "opsPerSec": 1621008,
+          "wireBytes": 803
+        }
+      ]
+    },
+    {
+      "id": "decode",
+      "title": "Full Message Decode Speed",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (Blood)",
+          "nsPerOp": 77,
+          "opsPerSec": 13037809,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "Protobuf (pkg/proto)",
+          "nsPerOp": 338,
+          "opsPerSec": 2955082
+        },
+        {
+          "name": "JSON (std.json)",
+          "nsPerOp": 1102,
+          "opsPerSec": 907358
+        }
+      ]
+    },
+    {
+      "id": "lookup_city",
+      "title": "Read a Single Nested Field",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (Blood)",
+          "nsPerOp": 55,
+          "opsPerSec": 18050541,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "Protobuf (pkg/proto)",
+          "nsPerOp": 339,
+          "opsPerSec": 2954209
+        },
+        {
+          "name": "JSON (std.json)",
+          "nsPerOp": 1095,
+          "opsPerSec": 913659
+        }
+      ]
+    },
+    {
+      "id": "mutate_sequence",
+      "title": "Selective Single-Field Mutation",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (Blood)",
+          "nsPerOp": 48,
+          "opsPerSec": 20746887,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "Protobuf (pkg/proto)",
+          "nsPerOp": 458,
+          "opsPerSec": 2184837
+        },
+        {
+          "name": "JSON (std.json)",
+          "nsPerOp": 1745,
+          "opsPerSec": 573164
+        }
+      ]
+    },
+    {
+      "id": "encode_nested_shift",
+      "title": "Large Embedded Message Encode",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (Blood)",
+          "nsPerOp": 885,
+          "opsPerSec": 1129943,
+          "wireBytes": 39250,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "Protobuf (pkg/proto)",
+          "nsPerOp": 1172,
+          "opsPerSec": 852951,
+          "wireBytes": 39227
+        },
+        {
+          "name": "JSON (std.json)",
+          "nsPerOp": 5084,
+          "opsPerSec": 196691,
+          "wireBytes": 39681
+        }
+      ]
+    },
+    {
+      "id": "mutate_embedded_grow",
+      "title": "Embedded Message Growth",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (Blood)",
+          "nsPerOp": 493,
+          "opsPerSec": 2028809,
+          "wireBytes": 21893,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "Protobuf (pkg/proto)",
+          "nsPerOp": 2818,
+          "opsPerSec": 354811,
+          "wireBytes": 21923
+        },
+        {
+          "name": "JSON (std.json)",
+          "nsPerOp": 8384,
+          "opsPerSec": 119274,
+          "wireBytes": 23914
+        }
+      ]
+    }
+  ]
+}

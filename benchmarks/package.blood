@@ -1,0 +1,12 @@
+/// PeerUpdate benchmark suite comparing OmniBuf against Blood's official `pkg/proto` and `std.json`.
+Package {
+    name: "omnibuf_benchmarks"
+    version: "0.1.0"
+    src: "."
+    entry: "omnibuf_benchmarks.main"
+    caps: [.Fs, .Stdio, .Env]
+    deps: [
+        Dep { name: "omnibuf", source: .Path { path: ".." }, caps: [] }
+        Dep { name: "proto", source: .Blood, caps: [] }
+    ]
+}

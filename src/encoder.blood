@@ -1,0 +1,420 @@
+/// High-performance single-pass OmniBuf v1 encoder with zero-memset buffer reuse
+/// and canonical 1-byte/2-byte in-place container backpatching.
+namespace omnibuf
+
+/// Reusable OmniBuf wire encoder backed by a pre-grown `std.bytes.Bytes` scratch buffer.
+/// Clearing resets `pos` to 0 without zero-filling previously written capacity.
+pub struct Encoder {
+    priv buf: std.bytes.Bytes
+    priv pos: u64
+    priv depth: u64
+    priv max_depth: u64
+}
+
+pub fn Encoder.new() -> Encoder {
+    Encoder.with_capacity(256u64)
+}
+
+pub fn Encoder.with_capacity(cap: u64) -> Encoder {
+    let init_cap: u64 = if cap < 64u64 { 64u64 } else { cap }
+    Encoder {
+        buf: std.bytes.Bytes.zeroed(init_cap),
+        pos: 0u64,
+        depth: 0u64,
+        max_depth: MAX_NESTING_DEPTH,
+    }
+}
+
+pub fn Encoder.with_options(cap: u64, opts: EncodeOptions) -> Encoder {
+    let e = Encoder.with_capacity(cap)
+    e.max_depth = opts.max_depth
+    e
+}
+
+/// Resets the write cursor to 0 while retaining the backing allocation (zero memset).
+@inline(always)
+pub fn Encoder.clear(mut e: Encoder) {
+    e.pos = 0u64
+    e.depth = 0u64
+}
+
+@inline(always)
+pub fn Encoder.len(e: Encoder) -> u64 {
+    e.pos
+}
+
+/// Borrows the encoded bytes `0..len` without copying.
+@inline(always)
+pub fn Encoder.view_of(e: Encoder) -> [u8] {
+    e.buf.view_range(0u64, e.pos)
+}
+
+/// Returns an owned copy of the encoded bytes as `Vec<u8>`.
+pub fn Encoder.to_vec(e: Encoder) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(e.pos)
+    if e.pos > 0u64 {
+        out.push_bytes(e.buf.view_range(0u64, e.pos))
+    }
+    out
+}
+
+/// Consumes the encoder and returns the encoded bytes as `Vec<u8>` without copying.
+pub fn Encoder.into_vec(move e: Encoder) -> Vec<u8> {
+    match move e {
+        Encoder { buf, pos, .. } => {
+            buf.truncate(pos)
+            buf.into_vec()
+        },
+    }
+}
+
+/// Ensures at least `extra + 9` writable bytes remain past `e.pos`.
+@inline(always)
+@overflow(wrap)
+pub fn Encoder.ensure(mut e: Encoder, extra: u64) {
+    let need: u64 = e.pos + extra + 9u64
+    if need > e.buf.len() {
+        e.grow_slow(need)
+    }
+}
+
+@cold
+priv fn Encoder.grow_slow(mut e: Encoder, need: u64) {
+    let cur: u64 = e.buf.len()
+    let doubled: u64 = if cur > 0u64 { cur * 2u64 } else { 256u64 }
+    let target: u64 = if doubled > need { doubled } else { need }
+    e.buf.resize(target, 0u8)
+}
+
+// ============================================================================
+// Low-Level Primitives
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+pub fn Encoder.write_byte(mut e: Encoder, b: u8) {
+    e.ensure(1u64)
+    let dst: [u8] = e.buf.slice_mut(0u64, e.buf.len())
+    dst[e.pos] = b
+    e.pos += 1u64
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Encoder.write_varint(mut e: Encoder, v: u64) {
+    e.ensure(9u64)
+    let dst: [u8] = e.buf.slice_mut(0u64, e.buf.len())
+    e.pos = put_varint_slice(mut dst, e.pos, v)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Encoder.write_u16_le(mut e: Encoder, v: u16) {
+    e.ensure(2u64)
+    let dst: [u8] = e.buf.slice_mut(0u64, e.buf.len())
+    std.bytes.store_u16_le_slice(mut dst, e.pos, v)
+    e.pos += 2u64
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Encoder.write_u32_le(mut e: Encoder, v: u32) {
+    e.ensure(4u64)
+    let dst: [u8] = e.buf.slice_mut(0u64, e.buf.len())
+    std.bytes.store_u32_le_slice(mut dst, e.pos, v)
+    e.pos += 4u64
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Encoder.write_u64_le(mut e: Encoder, v: u64) {
+    e.ensure(8u64)
+    let dst: [u8] = e.buf.slice_mut(0u64, e.buf.len())
+    std.bytes.store_u64_le_slice(mut dst, e.pos, v)
+    e.pos += 8u64
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Encoder.write_raw_bytes(mut e: Encoder, src: [u8]) {
+    let n: u64 = src.len()
+    if n == 0u64 { return }
+    e.ensure(n)
+    let dst: [u8] = e.buf.slice_mut(0u64, e.buf.len())
+    let _ = std.slice.copy_bytes(mut dst[e.pos..e.pos + n], src)
+    e.pos += n
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Encoder.write_tag(mut e: Encoder, field_num: u32, wt: u8) {
+    let tag: u64 = make_tag(field_num, wt)
+    e.write_varint(tag)
+}
+
+@inline(always)
+pub fn Encoder.write_string_payload(mut e: Encoder, s: str) {
+    let b: [u8] = s
+    e.write_varint(b.len())
+    e.write_raw_bytes(b)
+}
+
+@inline(always)
+pub fn Encoder.write_bytes_payload(mut e: Encoder, b: [u8]) {
+    e.write_varint(b.len())
+    e.write_raw_bytes(b)
+}
+
+// ============================================================================
+// Typed Field Writers
+// ============================================================================
+
+@inline(always)
+pub fn Encoder.write_uint_field(mut e: Encoder, field_num: u32, v: u64) {
+    e.write_tag(field_num, WIRE_UINT)
+    e.write_varint(v)
+}
+
+@inline(always)
+pub fn Encoder.write_sint32_field(mut e: Encoder, field_num: u32, v: i32) {
+    e.write_tag(field_num, WIRE_SINT)
+    e.write_varint(zigzag_encode_i32(v))
+}
+
+@inline(always)
+pub fn Encoder.write_sint64_field(mut e: Encoder, field_num: u32, v: i64) {
+    e.write_tag(field_num, WIRE_SINT)
+    e.write_varint(zigzag_encode_i64(v))
+}
+
+@inline(always)
+pub fn Encoder.write_bool_field(mut e: Encoder, field_num: u32, v: bool) {
+    e.write_tag(field_num, if v { WIRE_BOOL_TRUE } else { WIRE_BOOL_FALSE })
+}
+
+@inline(always)
+pub fn Encoder.write_fixed32_field(mut e: Encoder, field_num: u32, v: u32) {
+    e.write_tag(field_num, WIRE_FIXED32)
+    e.write_u32_le(v)
+}
+
+@inline(always)
+pub fn Encoder.write_fixed64_field(mut e: Encoder, field_num: u32, v: u64) {
+    e.write_tag(field_num, WIRE_FIXED64)
+    e.write_u64_le(v)
+}
+
+@inline(always)
+pub fn Encoder.write_sfixed32_field(mut e: Encoder, field_num: u32, v: i32) {
+    e.write_tag(field_num, WIRE_SFIXED32)
+    e.write_u32_le(v.to_u32())
+}
+
+@inline(always)
+pub fn Encoder.write_sfixed64_field(mut e: Encoder, field_num: u32, v: i64) {
+    e.write_tag(field_num, WIRE_SFIXED64)
+    e.write_u64_le(v.to_u64())
+}
+
+@inline(always)
+pub fn Encoder.write_float32_field(mut e: Encoder, field_num: u32, v: f32) {
+    e.write_tag(field_num, WIRE_FLOAT32)
+    e.write_u32_le(v.to_bits())
+}
+
+@inline(always)
+pub fn Encoder.write_float64_field(mut e: Encoder, field_num: u32, v: f64) {
+    e.write_tag(field_num, WIRE_FLOAT64)
+    e.write_u64_le(v.to_bits())
+}
+
+@inline(always)
+pub fn Encoder.write_string_field(mut e: Encoder, field_num: u32, s: str) {
+    e.write_tag(field_num, WIRE_STRING)
+    e.write_string_payload(s)
+}
+
+@inline(always)
+pub fn Encoder.write_bytes_field(mut e: Encoder, field_num: u32, b: [u8]) {
+    e.write_tag(field_num, WIRE_BYTES)
+    e.write_bytes_payload(b)
+}
+
+// ============================================================================
+// Single-Pass Container Framing (Canonical 1-Byte Reservation + In-Place Patch)
+// ============================================================================
+
+/// Reserves a 1-byte length slot for a container body and checks depth.
+/// Pair with `end_container(mark)`.
+@inline(always)
+pub fn Encoder.begin_container(mut e: Encoder) -> u64 fails { Error } {
+    if e.depth >= e.max_depth {
+        fail Error.DepthLimitExceeded
+    }
+    e.depth += 1u64
+    let mark: u64 = e.pos
+    e.write_byte(0u8)
+    mark
+}
+
+/// Patches the container length at `mark` using the minimal canonical PrefixVarint.
+/// If the body is >= 128 bytes, shifts the body right in place by `varint_len - 1`.
+@inline(always)
+@overflow(wrap)
+pub fn Encoder.end_container(mut e: Encoder, mark: u64) {
+    if e.depth > 0u64 {
+        e.depth -= 1u64
+    }
+    let body_start: u64 = mark + 1u64
+    let body_len: u64 = e.pos - body_start
+    if body_len < 128u64 {
+        let dst: [u8] = e.buf.slice_mut(0u64, e.buf.len())
+        dst[mark] = ((body_len << 1u64) | 1u64).to_u8()
+        return
+    }
+    e.end_container_shift(mark, body_start, body_len)
+}
+
+@cold
+@overflow(wrap)
+priv fn Encoder.end_container_shift(mut e: Encoder, mark: u64, body_start: u64, body_len: u64) {
+    let vlen: u64 = varint_len(body_len)
+    let shift: u64 = vlen - 1u64
+    e.ensure(shift)
+    let dst: [u8] = e.buf.slice_mut(0u64, e.buf.len())
+    std.slice.copy_within<u8>(mut dst, mark + vlen, body_start, body_len)
+    let _ = put_varint_slice(mut dst, mark, body_len)
+    e.pos += shift
+}
+
+/// Begins a tagged submessage field (`WIRE_SUBMSG`). Pair with `end_container`.
+@inline(always)
+pub fn Encoder.begin_submsg_field(mut e: Encoder, field_num: u32) -> u64 fails { Error } {
+    e.write_tag(field_num, WIRE_SUBMSG)
+    e.begin_container()?
+}
+
+/// Begins a tagged array field (`WIRE_ARRAY`) with element wire type and count.
+/// Pair with `end_container`.
+@inline(always)
+pub fn Encoder.begin_array_field(mut e: Encoder, field_num: u32, elem_wt: u8, count: u64) -> u64 fails { Error } {
+    e.write_tag(field_num, WIRE_ARRAY)
+    let mark: u64 = e.begin_container()?
+    e.write_byte(elem_wt)
+    e.write_varint(count)
+    mark
+}
+
+/// Begins a tagged map field (`WIRE_MAP`) with key/value wire types and entry count.
+/// Pair with `end_container`.
+@inline(always)
+pub fn Encoder.begin_map_field(mut e: Encoder, field_num: u32, key_wt: u8, val_wt: u8, count: u64) -> u64 fails { Error } {
+    e.write_tag(field_num, WIRE_MAP)
+    let mark: u64 = e.begin_container()?
+    e.write_byte(key_wt)
+    e.write_byte(val_wt)
+    e.write_varint(count)
+    mark
+}
+
+// ============================================================================
+// Packed Array Helpers
+// ============================================================================
+
+pub fn Encoder.write_uint32_array_field(mut e: Encoder, field_num: u32, xs: [u32]) fails { Error } {
+    let n: u64 = xs.len()
+    let mark: u64 = e.begin_array_field(field_num, WIRE_UINT, n)?
+    let i: u64 = 0u64
+    while i < n {
+        e.write_varint(xs[i].to_u64())
+        i += 1u64
+    }
+    e.end_container(mark)
+}
+
+pub fn Encoder.write_uint64_array_field(mut e: Encoder, field_num: u32, xs: [u64]) fails { Error } {
+    let n: u64 = xs.len()
+    let mark: u64 = e.begin_array_field(field_num, WIRE_UINT, n)?
+    let i: u64 = 0u64
+    while i < n {
+        e.write_varint(xs[i])
+        i += 1u64
+    }
+    e.end_container(mark)
+}
+
+pub fn Encoder.write_string_array_field(mut e: Encoder, field_num: u32, xs: [str]) fails { Error } {
+    let n: u64 = xs.len()
+    let mark: u64 = e.begin_array_field(field_num, WIRE_STRING, n)?
+    let i: u64 = 0u64
+    while i < n {
+        e.write_string_payload(xs[i])
+        i += 1u64
+    }
+    e.end_container(mark)
+}
+
+pub fn Encoder.write_bool_array_field(mut e: Encoder, field_num: u32, xs: [bool]) fails { Error } {
+    let n: u64 = xs.len()
+    let mark: u64 = e.begin_array_field(field_num, WIRE_BOOL_FALSE, n)?
+    let i: u64 = 0u64
+    while i < n {
+        e.write_byte(if xs[i] { 1u8 } else { 0u8 })
+        i += 1u64
+    }
+    e.end_container(mark)
+}
+
+// ============================================================================
+// Field #0 SchemaMeta Emitter (Deterministic Key Order)
+// ============================================================================
+
+/// Writes a Field #0 `SchemaMeta` header deterministically (keys sorted ascending).
+pub fn Encoder.write_schema_meta(mut e: Encoder, meta: SchemaMeta) fails { Error } {
+    let mark: u64 = e.begin_submsg_field(0u32)?
+    e.write_schema_meta_body(meta)?
+    e.end_container(mark)
+}
+
+priv fn Encoder.write_schema_meta_body(mut e: Encoder, meta: SchemaMeta) fails { Error } {
+    let tn: [u8] = meta.type_name
+    if tn.len() > 0u64 {
+        e.write_string_field(1u32, meta.type_name)
+    }
+    if meta.fields.len() > 0u64 {
+        let keys = Vec.with_capacity<u32>(meta.fields.len())
+        meta.fields.for_each(|k, _v| { keys.push(k) })
+        std.slice.sort_u32(mut keys.view_of_mut())
+        let mmark: u64 = e.begin_map_field(2u32, WIRE_UINT, WIRE_STRING, keys.len())?
+        let i: u64 = 0u64
+        while i < keys.len() {
+            let k: u32 = keys[i]
+            e.write_varint(k.to_u64())
+            if meta.fields.get_view(k) is .Some(name) {
+                e.write_string_payload(name)
+            } else {
+                e.write_string_payload("")
+            }
+            i += 1u64
+        }
+        e.end_container(mmark)
+    }
+    if meta.submsgs.len() > 0u64 {
+        let keys = Vec.with_capacity<u32>(meta.submsgs.len())
+        meta.submsgs.for_each(|k, _v| { keys.push(k) })
+        std.slice.sort_u32(mut keys.view_of_mut())
+        let mmark: u64 = e.begin_map_field(3u32, WIRE_UINT, WIRE_SUBMSG, keys.len())?
+        let i: u64 = 0u64
+        while i < keys.len() {
+            let k: u32 = keys[i]
+            e.write_varint(k.to_u64())
+            let smark: u64 = e.begin_container()?
+            if meta.submsgs.get_view(k) is .Some(boxed) {
+                e.write_schema_meta_body(boxed.view())?
+            }
+            e.end_container(smark)
+            i += 1u64
+        }
+        e.end_container(mmark)
+    }
+}

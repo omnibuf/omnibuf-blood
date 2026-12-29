@@ -1,0 +1,8 @@
+/// `omnibuf`: high-performance, self-describing binary serialization runtime for Blood.
+/// Pure safe Blood: zero dependencies, zero FFI, zero host capabilities.
+Package {
+    name: "omnibuf"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+}
