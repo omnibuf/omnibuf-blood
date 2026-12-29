@@ -16,6 +16,7 @@ permissions:
 jobs:
   ci:
     name: Blood CI & Conformance (${{ matrix.os_label }})
+    timeout-minutes: 30
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -42,7 +43,13 @@ jobs:
           cache: false
 
       - name: Install conformance-runner
-        run: go install github.com/omnibuf/omnibuf-go/cmd/conformance-runner@v0.2.18
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if go install github.com/omnibuf/omnibuf-go/cmd/conformance-runner@v0.2.18; then break; fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep $((attempt * 5))
+          done
 
       - name: Run full CI and conformance suite
         run: just ci
