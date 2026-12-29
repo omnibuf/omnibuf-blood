@@ -106,26 +106,6 @@ priv fn merge_shape(a: ShapeSummary, b: ShapeSummary) -> ShapeSummary {
 // Field #0 SchemaMeta Merging & Lookup
 // ============================================================================
 
-priv fn merge_schema_meta(mut dst: SchemaMeta, src: SchemaMeta) {
-    let tn: [u8] = src.type_name
-    if tn.len() > 0u64 {
-        dst.type_name = src.type_name.clone()
-    }
-    src.fields.for_each(|k, v| {
-        dst.fields.insert(k, v.clone())
-    })
-    src.submsgs.for_each(|k, boxed| {
-        let sub_copy = clone_schema_meta(boxed.view())
-        if dst.submsgs.get_view(k) is .Some(existing) {
-            let merged = clone_schema_meta(existing.view())
-            merge_schema_meta(mut merged, sub_copy)
-            dst.submsgs.insert(k, Box.new<SchemaMeta>(move merged))
-        } else {
-            dst.submsgs.insert(k, Box.new<SchemaMeta>(move sub_copy))
-        }
-    })
-}
-
 priv fn clone_schema_meta(src: SchemaMeta) -> SchemaMeta {
     let out = SchemaMeta.with_name(src.type_name)
     src.fields.for_each(|k, v| {
@@ -136,6 +116,20 @@ priv fn clone_schema_meta(src: SchemaMeta) -> SchemaMeta {
         out.submsgs.insert(k, Box.new<SchemaMeta>(move child))
     })
     out
+}
+
+/// Single-level framing validator for multi-segment `WIRE_SUBMSG` boundaries.
+/// Verifies tags and container length bounds within a segment without recursively
+/// re-validating nested submessages (which `decode_blind_inner` validates once).
+@overflow(wrap)
+priv fn validate_segment_framing(seg: [u8], depth: u64, mut budget: DecodeBudget) fails { Error } {
+    budget.check_depth(depth)?
+    let p: u64 = 0u64
+    let sn: u64 = seg.len()
+    while p < sn {
+        let tag: Tag = read_tag(seg, mut p)?
+        p = hop_value(seg, p, tag.wire_type)?
+    }
 }
 
 priv fn resolve_field_name(schema: SchemaMeta, field_num: u32) -> str {
@@ -187,7 +181,9 @@ priv fn decode_blind_inner(
     }
 
     // Pass 1: Pre-scan all Field #0 blocks so trailing metadata resolves earlier fields.
-    let active_schema = clone_schema_meta(inherited)
+    // Only clone `inherited` if a Field #0 block is actually present in `data`,
+    // and check recursive collisions once after merging all blocks at this level.
+    let owned_schema: Option<SchemaMeta> = .None
     let scan: u64 = 0u64
     let n: u64 = data.len()
     while scan < n {
@@ -196,17 +192,42 @@ priv fn decode_blind_inner(
             let slen: u64 = read_varint(data, mut scan)?
             if slen > n - scan { fail Error.Truncated }
             let block = decode_schema_meta(data[scan..scan + slen], depth + 1u64, mut budget)?
-            merge_schema_meta(mut active_schema, block)
-            check_schema_meta_collisions(active_schema)?
+            if owned_schema is .Some(existing) {
+                let acc = existing
+                merge_schema_meta_in_place(mut acc, move block)
+                owned_schema = .Some(move acc)
+            } else if inherited.fields.len() > 0u64 || inherited.submsgs.len() > 0u64 {
+                let acc = clone_schema_meta(inherited)
+                merge_schema_meta_in_place(mut acc, move block)
+                owned_schema = .Some(move acc)
+            } else {
+                owned_schema = .Some(move block)
+            }
             scan += slen
         } else {
             scan = hop_value(data, scan, tag.wire_type)?
         }
     }
+    if owned_schema is .Some(merged_sc) {
+        check_schema_meta_collisions(merged_sc)?
+        return decode_blind_pass2(data, merged_sc, depth, mut budget)?
+    }
+    decode_blind_pass2(data, inherited, depth, mut budget)?
+}
 
-    // Pass 2: Decode fields with shape consistency tracking and submsg segment accumulation.
+@overflow(wrap)
+priv fn decode_blind_pass2(
+    data: [u8],
+    active_schema: SchemaMeta,
+    depth: u64,
+    mut budget: DecodeBudget,
+) -> BlindObject fails { Error } {
+    let n: u64 = data.len()
+    let empty_schema = SchemaMeta.empty()
+    // Pass 2: Decode fields with shape consistency tracking and O(N) submsg segment accumulation.
     let out = BlindObject.empty()
     let shapes = Map.new<u32, ShapeSummary>()
+    let submsg_single = Map.new<u32, (u64, u64)>()
     let submsg_segs = Map.new<u32, Vec<u8>>()
     let submsg_order = Vec.new<u32>()
 
@@ -223,7 +244,6 @@ priv fn decode_blind_inner(
 
         let fnum: u32 = tag.field_num
         let wt: u8 = tag.wire_type
-        let fname: str = resolve_field_name(active_schema, fnum)
 
         if wt == WIRE_SUBMSG {
             budget.check_depth(depth + 1u64)?
@@ -236,31 +256,38 @@ priv fn decode_blind_inner(
             }
             let slen: u64 = read_varint(data, mut pos)?
             if slen > n - pos { fail Error.Truncated }
-            let seg = data[pos..pos + slen]
-            // Validate every segment individually per Spec section 2 before merging!
-            validate_message_inner(seg, depth + 1u64, mut budget)?
-            budget.charge_alloc(slen)?
-            if submsg_segs.get_view(fnum) is .Some(existing) {
-                let combined = Vec.with_capacity<u8>(existing.len() + slen)
-                combined.push_bytes(existing.view_of())
+            let seg_off: u64 = pos
+            let seg = data[seg_off..seg_off + slen]
+            if submsg_segs.remove(fnum) is .Some(existing) {
+                validate_segment_framing(seg, depth + 1u64, mut budget)?
+                budget.charge_alloc(slen)?
+                existing.push_bytes(seg)
+                submsg_segs.insert(fnum, move existing)
+            } else if submsg_single.remove(fnum) is .Some(first_span) {
+                let (first_off, first_len) = first_span
+                let first_seg = data[first_off..first_off + first_len]
+                validate_segment_framing(first_seg, depth + 1u64, mut budget)?
+                validate_segment_framing(seg, depth + 1u64, mut budget)?
+                budget.charge_alloc(first_len + slen)?
+                let combined = Vec.with_capacity<u8>(first_len + slen)
+                combined.push_bytes(first_seg)
                 combined.push_bytes(seg)
                 submsg_segs.insert(fnum, move combined)
             } else {
-                let buf = Vec.with_capacity<u8>(slen)
-                buf.push_bytes(seg)
-                submsg_segs.insert(fnum, move buf)
+                submsg_single.insert(fnum, (seg_off, slen))
             }
             pos += slen
             continue
         }
 
-        let child_schema: SchemaMeta = if active_schema.submsgs.get_view(fnum) is .Some(boxed) {
-            clone_schema_meta(boxed.view())
-        } else {
-            SchemaMeta.empty()
-        }
+        budget.charge_alloc(48u64)?
+        let fname: str = resolve_field_name(active_schema, fnum)
 
-        let (val, cur_shape) = decode_blind_value(data, mut pos, wt, child_schema, depth, mut budget)?
+        let (val, cur_shape) = if active_schema.submsgs.get_view(fnum) is .Some(boxed) {
+            decode_blind_value(data, mut pos, wt, boxed.view(), depth, mut budget)?
+        } else {
+            decode_blind_value(data, mut pos, wt, empty_schema, depth, mut budget)?
+        }
         if shapes.get_view(fnum) is .Some(prev) {
             if !shapes_compatible(prev, cur_shape) { fail Error.WireTypeMismatch }
             let merged_sh = merge_shape(prev, cur_shape)
@@ -322,14 +349,22 @@ priv fn decode_blind_inner(
     let si: u64 = 0u64
     while si < submsg_order.len() {
         let fnum: u32 = submsg_order[si]
+        budget.charge_alloc(64u64)?
         let fname: str = resolve_field_name(active_schema, fnum)
-        let child_schema: SchemaMeta = if active_schema.submsgs.get_view(fnum) is .Some(boxed) {
-            clone_schema_meta(boxed.view())
-        } else {
-            SchemaMeta.empty()
-        }
         if submsg_segs.get_view(fnum) is .Some(seg_bytes) {
-            let sub_obj = decode_blind_inner(seg_bytes.view_of(), child_schema, depth + 1u64, mut budget)?
+            let sub_obj = if active_schema.submsgs.get_view(fnum) is .Some(boxed) {
+                decode_blind_inner(seg_bytes.view_of(), boxed.view(), depth + 1u64, mut budget)?
+            } else {
+                decode_blind_inner(seg_bytes.view_of(), empty_schema, depth + 1u64, mut budget)?
+            }
+            out.put(fname, .Object(move sub_obj))
+        } else if submsg_single.remove(fnum) is .Some(span) {
+            let (off, slen) = span
+            let sub_obj = if active_schema.submsgs.get_view(fnum) is .Some(boxed) {
+                decode_blind_inner(data[off..off + slen], boxed.view(), depth + 1u64, mut budget)?
+            } else {
+                decode_blind_inner(data[off..off + slen], empty_schema, depth + 1u64, mut budget)?
+            }
             out.put(fname, .Object(move sub_obj))
         }
         si += 1u64
@@ -360,37 +395,37 @@ priv fn decode_blind_value(
         2u8 => (.Bool(false), ShapeSummary.leaf(WIRE_BOOL_FALSE)),
         3u8 => (.Bool(true), ShapeSummary.leaf(WIRE_BOOL_FALSE)),
         4u8 => {
-            if n - pos < 4u64 { fail Error.Truncated }
+            if pos > n || n - pos < 4u64 { fail Error.Truncated }
             let v: u64 = std.bytes.load_u32_le(data, pos).to_u64()
             pos += 4u64
             (.Uint(v), ShapeSummary.leaf(WIRE_FIXED32))
         },
         5u8 => {
-            if n - pos < 8u64 { fail Error.Truncated }
+            if pos > n || n - pos < 8u64 { fail Error.Truncated }
             let v: u64 = std.bytes.load_u64_le(data, pos)
             pos += 8u64
             (.Uint(v), ShapeSummary.leaf(WIRE_FIXED64))
         },
         6u8 => {
-            if n - pos < 4u64 { fail Error.Truncated }
+            if pos > n || n - pos < 4u64 { fail Error.Truncated }
             let v: i64 = std.bytes.load_u32_le(data, pos).to_i32().to_i64()
             pos += 4u64
             (.Int(v), ShapeSummary.leaf(WIRE_SFIXED32))
         },
         7u8 => {
-            if n - pos < 8u64 { fail Error.Truncated }
+            if pos > n || n - pos < 8u64 { fail Error.Truncated }
             let v: i64 = std.bytes.load_u64_le(data, pos).to_i64()
             pos += 8u64
             (.Int(v), ShapeSummary.leaf(WIRE_SFIXED64))
         },
         8u8 => {
-            if n - pos < 4u64 { fail Error.Truncated }
+            if pos > n || n - pos < 4u64 { fail Error.Truncated }
             let v: f32 = std.f32.from_bits(std.bytes.load_u32_le(data, pos))
             pos += 4u64
             (.Float32(v), ShapeSummary.leaf(WIRE_FLOAT32))
         },
         9u8 => {
-            if n - pos < 8u64 { fail Error.Truncated }
+            if pos > n || n - pos < 8u64 { fail Error.Truncated }
             let v: f64 = std.f64.from_bits(std.bytes.load_u64_le(data, pos))
             pos += 8u64
             (.Float64(v), ShapeSummary.leaf(WIRE_FLOAT64))
@@ -416,6 +451,7 @@ priv fn decode_blind_value(
             budget.check_depth(depth + 1u64)?
             let slen: u64 = read_varint(data, mut pos)?
             if slen > n - pos { fail Error.Truncated }
+            budget.charge_alloc(64u64)?
             let sub = decode_blind_inner(data[pos..pos + slen], child_schema, depth + 1u64, mut budget)?
             pos += slen
             (.Object(move sub), ShapeSummary.leaf(WIRE_SUBMSG))
@@ -431,9 +467,11 @@ priv fn decode_blind_value(
             if !is_valid_container_elem_type(elem_wt) { fail Error.InvalidWireType }
             let count: u64 = read_varint(data[0u64..aend], mut pos)?
             budget.charge_elements(count)?
+            if count > aend - pos { fail Error.Truncated }
+            budget.charge_alloc(count * 32u64)?
             let arr = Vec.with_capacity<BlindValue>(bounded_reserve(count))
             if elem_wt == WIRE_BOOL_FALSE {
-                if count > aend - pos || pos + count != aend { fail Error.Truncated }
+                if pos + count != aend { fail Error.Truncated }
                 let i: u64 = 0u64
                 while i < count {
                     let b: u8 = data[pos + i]
@@ -449,8 +487,7 @@ priv fn decode_blind_value(
             let merged_elem: Vec<ShapeSummary> = Vec.new<ShapeSummary>()
             let i: u64 = 0u64
             while i < count {
-                let elem_schema = clone_schema_meta(child_schema)
-                let (ev, esh) = decode_blind_value(data[0u64..aend], mut pos, elem_wt, elem_schema, depth + 1u64, mut budget)?
+                let (ev, esh) = decode_blind_value(data[0u64..aend], mut pos, elem_wt, child_schema, depth + 1u64, mut budget)?
                 if merged_elem.len() > 0u64 {
                     if !shapes_compatible(merged_elem[0u64], esh) { fail Error.WireTypeMismatch }
                     let m = merge_shape(merged_elem[0u64], esh)
@@ -486,12 +523,13 @@ priv fn decode_blind_value(
             if !is_valid_container_elem_type(val_wt) { fail Error.InvalidWireType }
             let count: u64 = read_varint(data[0u64..mend], mut pos)?
             budget.charge_elements(count)?
+            if count > ((mend - pos) >> 1u64) { fail Error.Truncated }
+            budget.charge_alloc(count * 48u64)?
             let obj = BlindObject.empty()
             let merged_val: Vec<ShapeSummary> = Vec.new<ShapeSummary>()
             let i: u64 = 0u64
             while i < count {
                 let kstr: str = decode_blind_map_key(data[0u64..mend], mut pos, key_wt, mut budget)?
-                let val_schema = clone_schema_meta(child_schema)
                 let (ev, vsh) = if val_wt == WIRE_BOOL_FALSE {
                     if pos >= mend { fail Error.Truncated }
                     let bb: u8 = data[pos]
@@ -499,7 +537,7 @@ priv fn decode_blind_value(
                     pos += 1u64
                     (BlindValue.Bool(bb == 1u8), ShapeSummary.leaf(WIRE_BOOL_FALSE))
                 } else {
-                    decode_blind_value(data[0u64..mend], mut pos, val_wt, val_schema, depth + 1u64, mut budget)?
+                    decode_blind_value(data[0u64..mend], mut pos, val_wt, child_schema, depth + 1u64, mut budget)?
                 }
                 if merged_val.len() > 0u64 {
                     if !shapes_compatible(merged_val[0u64], vsh) { fail Error.WireTypeMismatch }
@@ -545,10 +583,12 @@ priv fn decode_blind_map_key(data: [u8], mut pos: u64, key_wt: u8, mut budget: D
     match key_wt {
         0u8 => {
             let v: u64 = read_varint(data, mut pos)?
+            budget.charge_alloc(24u64)?
             u64_to_str(v)
         },
         1u8 => {
             let v: i64 = zigzag_decode_i64(read_varint(data, mut pos)?)
+            budget.charge_alloc(24u64)?
             i64_to_str(v)
         },
         2u8 | 3u8 => {
@@ -559,27 +599,31 @@ priv fn decode_blind_map_key(data: [u8], mut pos: u64, key_wt: u8, mut budget: D
             if b == 1u8 { "true" } else { "false" }
         },
         4u8 => {
-            if n - pos < 4u64 { fail Error.Truncated }
+            if pos > n || n - pos < 4u64 { fail Error.Truncated }
             let v: u64 = std.bytes.load_u32_le(data, pos).to_u64()
             pos += 4u64
+            budget.charge_alloc(24u64)?
             u64_to_str(v)
         },
         5u8 => {
-            if n - pos < 8u64 { fail Error.Truncated }
+            if pos > n || n - pos < 8u64 { fail Error.Truncated }
             let v: u64 = std.bytes.load_u64_le(data, pos)
             pos += 8u64
+            budget.charge_alloc(24u64)?
             u64_to_str(v)
         },
         6u8 => {
-            if n - pos < 4u64 { fail Error.Truncated }
+            if pos > n || n - pos < 4u64 { fail Error.Truncated }
             let v: i64 = std.bytes.load_u32_le(data, pos).to_i32().to_i64()
             pos += 4u64
+            budget.charge_alloc(24u64)?
             i64_to_str(v)
         },
         7u8 => {
-            if n - pos < 8u64 { fail Error.Truncated }
+            if pos > n || n - pos < 8u64 { fail Error.Truncated }
             let v: i64 = std.bytes.load_u64_le(data, pos).to_i64()
             pos += 8u64
+            budget.charge_alloc(24u64)?
             i64_to_str(v)
         },
         10u8 => {

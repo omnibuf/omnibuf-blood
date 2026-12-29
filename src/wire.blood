@@ -173,19 +173,40 @@ pub fn hop_value(data: [u8], pos: u64, wt: u8) -> u64 fails { Error } {
             let _ = read_varint(data, mut p)?
             p
         },
-        2u8 | 3u8 => pos,
+        2u8 | 3u8 => {
+            if pos > n { fail Error.Truncated }
+            pos
+        },
         4u8 | 6u8 | 8u8 => {
-            if n - pos < 4u64 { fail Error.Truncated }
+            if pos > n || n - pos < 4u64 { fail Error.Truncated }
             pos + 4u64
         },
         5u8 | 7u8 | 9u8 => {
-            if n - pos < 8u64 { fail Error.Truncated }
+            if pos > n || n - pos < 8u64 { fail Error.Truncated }
             pos + 8u64
         },
-        10u8 | 11u8 | 12u8 | 13u8 | 14u8 | 15u8 => {
+        10u8 | 11u8 | 12u8 => {
             let p: u64 = pos
             let l: u64 = read_varint(data, mut p)?
             if l > n - p { fail Error.Truncated }
+            p + l
+        },
+        13u8 => {
+            let p: u64 = pos
+            let l: u64 = read_varint(data, mut p)?
+            if l < 2u64 || l > n - p { fail Error.Truncated }
+            p + l
+        },
+        14u8 => {
+            let p: u64 = pos
+            let l: u64 = read_varint(data, mut p)?
+            if l < 3u64 || l > n - p { fail Error.Truncated }
+            p + l
+        },
+        15u8 => {
+            let p: u64 = pos
+            let l: u64 = read_varint(data, mut p)?
+            if l < 1u64 || l > n - p { fail Error.Truncated }
             p + l
         },
         _ => fail Error.InvalidWireType,
@@ -196,7 +217,7 @@ pub fn hop_value(data: [u8], pos: u64, wt: u8) -> u64 fails { Error } {
 // Strict Recursive Validator (Spec Section 2, Field #0, Strict UTF-8, Budget)
 // ============================================================================
 
-/// Checks that no two distinct field numbers in `meta.fields` share the same name (Spec §8.2).
+/// Checks recursively that no two distinct field numbers share the same name (Spec §8.2).
 pub fn check_schema_meta_collisions(meta: SchemaMeta) fails { Error } {
     let seen = Map.new<str, u32>()
     let collision: bool = false
@@ -212,6 +233,69 @@ pub fn check_schema_meta_collisions(meta: SchemaMeta) fails { Error } {
     if collision {
         fail Error.InvalidSchemaMeta
     }
+    meta.submsgs.for_each(|_k, boxed| {
+        if !collision {
+            let sub_err: Option<Error> = try { check_schema_meta_collisions(boxed.view())?; .None } catch { e => .Some(e) }
+            if sub_err is .Some(_) {
+                collision = true
+            }
+        }
+    })
+    if collision {
+        fail Error.InvalidSchemaMeta
+    }
+}
+
+/// Moves all entries from `src` into `dst` in place without cloning `dst`.
+pub fn merge_schema_meta_in_place(mut dst: SchemaMeta, move src: SchemaMeta) {
+    match move src {
+        SchemaMeta { type_name, fields, submsgs } => {
+            let tn: [u8] = type_name
+            if tn.len() > 0u64 {
+                dst.type_name = type_name.clone()
+            }
+            for entry in move fields.into_entries() {
+                match move entry {
+                    (k, v) => dst.fields.insert(k, move v),
+                }
+            }
+            for entry in move submsgs.into_entries() {
+                match move entry {
+                    (k, sub_box) => {
+                        if dst.submsgs.remove(k) is .Some(existing) {
+                            let eb = existing.view_of_mut()
+                            merge_schema_meta_from_view(mut eb[0u64], sub_box.view())
+                            dst.submsgs.insert(k, move existing)
+                        } else {
+                            dst.submsgs.insert(k, move sub_box)
+                        }
+                    },
+                }
+            }
+        },
+    }
+}
+
+/// Merges a borrowed `src` into `dst` in place (mutating `dst` without cloning `dst`).
+priv fn merge_schema_meta_from_view(mut dst: SchemaMeta, src: SchemaMeta) {
+    let tn: [u8] = src.type_name
+    if tn.len() > 0u64 {
+        dst.type_name = src.type_name.clone()
+    }
+    src.fields.for_each(|k, v| {
+        dst.fields.insert(k, v.clone())
+    })
+    src.submsgs.for_each(|k, boxed| {
+        if dst.submsgs.remove(k) is .Some(existing) {
+            let eb = existing.view_of_mut()
+            merge_schema_meta_from_view(mut eb[0u64], boxed.view())
+            dst.submsgs.insert(k, move existing)
+        } else {
+            let fresh = SchemaMeta.empty()
+            merge_schema_meta_from_view(mut fresh, boxed.view())
+            dst.submsgs.insert(k, Box.new<SchemaMeta>(move fresh))
+        }
+    })
 }
 
 /// Validates a Field #0 SchemaMeta payload recursively within `depth` and `budget`.
@@ -221,7 +305,7 @@ pub fn validate_schema_meta(data: [u8], depth: u64, mut budget: DecodeBudget) fa
 }
 
 /// Decodes Field #0 SchemaMeta into an owned `SchemaMeta`, validating all fields,
-/// depth (`depth + 2` per children map + submsg), UTF-8, and name collisions.
+/// depth (`depth + 2` per children map + submsg), UTF-8, and recursive name collisions.
 @overflow(wrap)
 pub fn decode_schema_meta(data: [u8], depth: u64, mut budget: DecodeBudget) -> SchemaMeta fails { Error } {
     budget.check_depth(depth)?
@@ -256,6 +340,7 @@ pub fn decode_schema_meta(data: [u8], depth: u64, mut budget: DecodeBudget) -> S
                 if kwt != WIRE_UINT || vwt != WIRE_STRING { fail Error.InvalidSchemaMeta }
                 let count: u64 = read_varint(data[0u64..mend], mut pos)?
                 budget.charge_elements(count)?
+                if count > ((mend - pos) >> 1u64) { fail Error.Truncated }
                 let i: u64 = 0u64
                 while i < count {
                     let fid: u64 = read_varint(data[0u64..mend], mut pos)?
@@ -264,7 +349,7 @@ pub fn decode_schema_meta(data: [u8], depth: u64, mut budget: DecodeBudget) -> S
                     }
                     let vlen: u64 = read_varint(data[0u64..mend], mut pos)?
                     if vlen > mend - pos { fail Error.Truncated }
-                    budget.charge_alloc(vlen)?
+                    budget.charge_alloc(vlen + 32u64)?
                     let name = try { std.bytes.to_str(data[pos..pos + vlen])? } catch { std.Malformed { .. } => fail Error.InvalidUtf8 }
                     out.fields.insert(fid.to_u32(), name)
                     pos += vlen
@@ -285,8 +370,9 @@ pub fn decode_schema_meta(data: [u8], depth: u64, mut budget: DecodeBudget) -> S
                 if kwt != WIRE_UINT || vwt != WIRE_SUBMSG { fail Error.InvalidSchemaMeta }
                 let count: u64 = read_varint(data[0u64..mend], mut pos)?
                 budget.charge_elements(count)?
+                if count > ((mend - pos) >> 1u64) { fail Error.Truncated }
                 // Within a single WireMap occurrence, duplicate keys replace (last-write-wins).
-                // Across separate field #3 occurrences, child SchemaMetas merge.
+                // Across separate field #3 occurrences, child SchemaMetas merge in place.
                 let map_entries = Map.new<u32, Box<SchemaMeta>>()
                 let i: u64 = 0u64
                 while i < count {
@@ -296,6 +382,7 @@ pub fn decode_schema_meta(data: [u8], depth: u64, mut budget: DecodeBudget) -> S
                     }
                     let slen: u64 = read_varint(data[0u64..mend], mut pos)?
                     if slen > mend - pos { fail Error.Truncated }
+                    budget.charge_alloc(64u64)?
                     // Each children map entry traverses WireMap (+1) + WireSubMsg (+1) = depth + 2.
                     let sub = decode_schema_meta(data[pos..pos + slen], depth + 2u64, mut budget)?
                     map_entries.insert(fid.to_u32(), Box.new<SchemaMeta>(move sub))
@@ -303,20 +390,19 @@ pub fn decode_schema_meta(data: [u8], depth: u64, mut budget: DecodeBudget) -> S
                     i += 1u64
                 }
                 if pos != mend { fail Error.InvalidSchemaMeta }
-                let merged_collision: bool = false
-                map_entries.for_each(|fid32, boxed| {
-                    let sub_copy = clone_schema_meta_wire(boxed.view())
-                    if out.submsgs.get_view(fid32) is .Some(existing) {
-                        let merged = clone_schema_meta_wire(existing.view())
-                        merge_schema_meta_wire(mut merged, sub_copy)
-                        let col_err: Option<Error> = try { check_schema_meta_collisions(merged)?; .None } catch { e => .Some(e) }
-                        if col_err is .Some(_) { merged_collision = true }
-                        out.submsgs.insert(fid32, Box.new<SchemaMeta>(move merged))
-                    } else {
-                        out.submsgs.insert(fid32, Box.new<SchemaMeta>(move sub_copy))
+                for entry in move map_entries.into_entries() {
+                    match move entry {
+                        (fid32, sub_box) => {
+                            if out.submsgs.remove(fid32) is .Some(existing) {
+                                let eb = existing.view_of_mut()
+                                merge_schema_meta_from_view(mut eb[0u64], sub_box.view())
+                                out.submsgs.insert(fid32, move existing)
+                            } else {
+                                out.submsgs.insert(fid32, move sub_box)
+                            }
+                        },
                     }
-                })
-                if merged_collision { fail Error.InvalidSchemaMeta }
+                }
             },
             _ => {
                 pos = validate_value(data, pos, tag.wire_type, depth + 1u64, mut budget)?
@@ -325,32 +411,6 @@ pub fn decode_schema_meta(data: [u8], depth: u64, mut budget: DecodeBudget) -> S
     }
     check_schema_meta_collisions(out)?
     out
-}
-
-priv fn clone_schema_meta_wire(src: SchemaMeta) -> SchemaMeta {
-    let out = SchemaMeta.with_name(src.type_name)
-    src.fields.for_each(|k, v| { out.fields.insert(k, v.clone()) })
-    src.submsgs.for_each(|k, boxed| {
-        let child = clone_schema_meta_wire(boxed.view())
-        out.submsgs.insert(k, Box.new<SchemaMeta>(move child))
-    })
-    out
-}
-
-priv fn merge_schema_meta_wire(mut dst: SchemaMeta, src: SchemaMeta) {
-    let tn: [u8] = src.type_name
-    if tn.len() > 0u64 { dst.type_name = src.type_name.clone() }
-    src.fields.for_each(|k, v| { dst.fields.insert(k, v.clone()) })
-    src.submsgs.for_each(|k, boxed| {
-        let sub_copy = clone_schema_meta_wire(boxed.view())
-        if dst.submsgs.get_view(k) is .Some(existing) {
-            let merged = clone_schema_meta_wire(existing.view())
-            merge_schema_meta_wire(mut merged, sub_copy)
-            dst.submsgs.insert(k, Box.new<SchemaMeta>(move merged))
-        } else {
-            dst.submsgs.insert(k, Box.new<SchemaMeta>(move sub_copy))
-        }
-    })
 }
 
 /// Validates a single wire value at `data[pos..]` (strict UTF-8, recursive containers, budget).
@@ -363,13 +423,16 @@ pub fn validate_value(data: [u8], pos: u64, wt: u8, depth: u64, mut budget: Deco
             let _ = read_varint(data, mut p)?
             p
         },
-        2u8 | 3u8 => pos,
+        2u8 | 3u8 => {
+            if pos > n { fail Error.Truncated }
+            pos
+        },
         4u8 | 6u8 | 8u8 => {
-            if n - pos < 4u64 { fail Error.Truncated }
+            if pos > n || n - pos < 4u64 { fail Error.Truncated }
             pos + 4u64
         },
         5u8 | 7u8 | 9u8 => {
-            if n - pos < 8u64 { fail Error.Truncated }
+            if pos > n || n - pos < 8u64 { fail Error.Truncated }
             pos + 8u64
         },
         10u8 => {
@@ -405,8 +468,9 @@ pub fn validate_value(data: [u8], pos: u64, wt: u8, depth: u64, mut budget: Deco
             if !is_valid_container_elem_type(elem_wt) { fail Error.InvalidWireType }
             let count: u64 = read_varint(data[0u64..aend], mut p)?
             budget.charge_elements(count)?
+            if count > aend - p { fail Error.Truncated }
             if elem_wt == WIRE_BOOL_FALSE {
-                if count > aend - p || p + count != aend { fail Error.Truncated }
+                if p + count != aend { fail Error.Truncated }
                 let i: u64 = 0u64
                 while i < count {
                     if data[p + i] > 1u8 { fail Error.InvalidWireType }
@@ -447,6 +511,7 @@ pub fn validate_value(data: [u8], pos: u64, wt: u8, depth: u64, mut budget: Deco
             if !is_valid_container_elem_type(val_wt) { fail Error.InvalidWireType }
             let count: u64 = read_varint(data[0u64..mend], mut p)?
             budget.charge_elements(count)?
+            if count > ((mend - p) >> 1u64) { fail Error.Truncated }
             let elem_depth: u64 = depth + 1u64
             let i: u64 = 0u64
             while i < count {
@@ -486,16 +551,31 @@ pub fn validate_message_inner(data: [u8], depth: u64, mut budget: DecodeBudget) 
     budget.check_depth(depth)?
     let pos: u64 = 0u64
     let n: u64 = data.len()
+    let merged_meta: Option<SchemaMeta> = .None
+    let meta_blocks: u64 = 0u64
     while pos < n {
         let tag: Tag = read_tag(data, mut pos)?
         budget.charge_elements(1u64)?
         if tag.field_num == 0u32 {
             let slen: u64 = read_varint(data, mut pos)?
             if slen > n - pos { fail Error.Truncated }
-            validate_schema_meta(data[pos..pos + slen], depth + 1u64, mut budget)?
+            let block = decode_schema_meta(data[pos..pos + slen], depth + 1u64, mut budget)?
+            meta_blocks += 1u64
+            if merged_meta is .Some(existing) {
+                let acc = existing
+                merge_schema_meta_in_place(mut acc, move block)
+                merged_meta = .Some(move acc)
+            } else {
+                merged_meta = .Some(move block)
+            }
             pos += slen
         } else {
             pos = validate_value(data, pos, tag.wire_type, depth, mut budget)?
+        }
+    }
+    if meta_blocks > 1u64 {
+        if merged_meta is .Some(acc) {
+            check_schema_meta_collisions(acc)?
         }
     }
 }

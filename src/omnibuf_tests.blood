@@ -148,3 +148,373 @@ test "security: enforce depth limit on nested submessages" {
     let depth_rej: Option<Error> = try { validate_message(inner.view_of(), DecodeOptions.standard())?; .None } catch { e => .Some(e) }
     assert depth_rej == .Some(Error.DepthLimitExceeded)
 }
+
+test "security: O(N) repeated WIRE_SUBMSG segment merge and split-field rejection" {
+    let enc = Encoder.new()
+    let i: u64 = 0u64
+    while i < 5_000u64 {
+        let m = enc.begin_submsg_field(1u32)?
+        enc.write_uint_field(1u32, i)
+        enc.end_container(m)
+        i += 1u64
+    }
+    let js = decode_blind_json(enc.view_of())?
+    assert js == "{\"field_1\":{\"field_1\":4999}}"
+
+    // A field split across two submsg segment boundaries must fail with Truncated
+    let split = Encoder.new()
+    let s1 = split.begin_submsg_field(1u32)?
+    split.write_tag(1u32, WIRE_STRING)
+    split.write_varint(4u64)
+    split.write_raw_bytes("ab")
+    split.end_container(s1)
+    let s2 = split.begin_submsg_field(1u32)?
+    split.write_raw_bytes("cd")
+    split.end_container(s2)
+    let split_rej: Option<Error> = try { let _ = decode_blind(split.view_of())?; .None } catch { e => .Some(e) }
+    assert split_rej == .Some(Error.Truncated)
+}
+
+test "security: deep nested submessages do not double-charge element budget in blind decode" {
+    // Leaf message: 200-element uint array (201 elements total at leaf)
+    let leaf = Encoder.new()
+    let am = leaf.begin_array_field(1u32, WIRE_UINT, 200u64)?
+    let i: u64 = 0u64
+    while i < 200u64 {
+        leaf.write_varint(i)
+        i += 1u64
+    }
+    leaf.end_container(am)
+
+    // Wrap 25 levels deep: total elements = 25 outer fields + 1 array field + 200 elems = 226
+    let inner = leaf.into_vec()
+    let d: u64 = 0u64
+    while d < 25u64 {
+        let wrap = Encoder.new()
+        let wm = wrap.begin_submsg_field(1u32)?
+        wrap.write_raw_bytes(inner.view_of())
+        wrap.end_container(wm)
+        inner = wrap.into_vec()
+        d += 1u64
+    }
+
+    // With O(D^2) re-validation this would charge ~5,200 elements and falsely fail.
+    let tight = DecodeOptions {
+        max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+        max_depth: MAX_NESTING_DEPTH,
+        max_elements: 500u64,
+        max_alloc_bytes: DEFAULT_MAX_ALLOC_BYTES,
+    }
+    let obj = decode_blind_with_options(inner.view_of(), tight)?
+    assert obj.len() == 1u64
+}
+
+test "security: zero-clone SchemaMeta inheritance across large arrays and repeated Field #0" {
+    let enc = Encoder.new()
+    let child_meta = SchemaMeta.with_name("Item")
+    let f: u32 = 1u32
+    while f <= 100u32 {
+        child_meta.add_field(f, "field_name_${f}")
+        f += 1u32
+    }
+    let root_meta = SchemaMeta.with_name("Batch")
+    root_meta.add_field(1u32, "items")
+    root_meta.add_submsg(1u32, move child_meta)
+    enc.write_schema_meta(root_meta)?
+
+    // 2,000-element array of submessages inheriting the 100-field child schema
+    let am = enc.begin_array_field(1u32, WIRE_SUBMSG, 2_000u64)?
+    let i: u64 = 0u64
+    while i < 2_000u64 {
+        let em = enc.begin_container()?
+        enc.write_uint_field(1u32, i)
+        enc.end_container(em)
+        i += 1u64
+    }
+    enc.end_container(am)
+
+    let obj = decode_blind(enc.view_of())?
+    assert obj.len() == 1u64
+
+    // 200 repeated Field #0 blocks updating a nested child schema in place
+    let meta_enc = Encoder.new()
+    let k: u32 = 1u32
+    while k <= 200u32 {
+        let c = SchemaMeta.with_name("Child")
+        c.add_field(k, "k_${k}")
+        let r = SchemaMeta.with_name("Root")
+        r.add_submsg(1u32, move c)
+        meta_enc.write_schema_meta(r)?
+        k += 1u32
+    }
+    let sm = meta_enc.begin_submsg_field(1u32)?
+    meta_enc.write_uint_field(200u32, 7u64)
+    meta_enc.end_container(sm)
+    let js = decode_blind_json(meta_enc.view_of())?
+    assert js == "{\"field_1\":{\"k_200\":7}}"
+}
+
+test "security: enforce max_alloc_bytes on blind and typed containers and empty strings" {
+    let tight = DecodeOptions {
+        max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+        max_depth: MAX_NESTING_DEPTH,
+        max_elements: DEFAULT_MAX_ELEMENTS,
+        max_alloc_bytes: 512u64,
+    }
+
+    // 50 1-byte bools in WIRE_ARRAY exceed 512B alloc budget in blind decode
+    let bool_enc = Encoder.new()
+    let bm = bool_enc.begin_array_field(1u32, WIRE_BOOL_FALSE, 50u64)?
+    let i: u64 = 0u64
+    while i < 50u64 { bool_enc.write_byte(1u8); i += 1u64 }
+    bool_enc.end_container(bm)
+    let b_err: Option<Error> = try { let _ = decode_blind_with_options(bool_enc.view_of(), tight)?; .None } catch { e => .Some(e) }
+    assert b_err == .Some(Error.AllocLimitExceeded)
+
+    // 20 int-key map entries exceed 512B alloc budget in blind decode
+    let map_enc = Encoder.new()
+    let mm = map_enc.begin_map_field(1u32, WIRE_UINT, WIRE_UINT, 20u64)?
+    let j: u64 = 0u64
+    while j < 20u64 {
+        map_enc.write_varint(j)
+        map_enc.write_varint(j)
+        j += 1u64
+    }
+    map_enc.end_container(mm)
+    let m_err: Option<Error> = try { let _ = decode_blind_with_options(map_enc.view_of(), tight)?; .None } catch { e => .Some(e) }
+    assert m_err == .Some(Error.AllocLimitExceeded)
+
+    // 20 scalar fields with fallback names exceed 512B alloc budget in blind decode
+    let fld_enc = Encoder.new()
+    let f: u32 = 1u32
+    while f <= 20u32 {
+        fld_enc.write_bool_field(f, true)
+        f += 1u32
+    }
+    let f_err: Option<Error> = try { let _ = decode_blind_with_options(fld_enc.view_of(), tight)?; .None } catch { e => .Some(e) }
+    assert f_err == .Some(Error.AllocLimitExceeded)
+
+    // Typed Decoder: 200 1-byte u32 array elements exceed 512B alloc budget
+    let u32_enc = Encoder.new()
+    let um = u32_enc.begin_array_field(1u32, WIRE_UINT, 200u64)?
+    let u: u64 = 0u64
+    while u < 200u64 { u32_enc.write_varint(1u64); u += 1u64 }
+    u32_enc.end_container(um)
+    let uw = u32_enc.view_of()
+    let dec1 = Decoder.new(uw, tight)?
+    let tag1 = dec1.next_tag(uw)?
+    assert tag1 is .Some(_)
+    let out_u32 = Vec.new<u32>()
+    let u_err: Option<Error> = try { dec1.read_u32_array(uw, WIRE_ARRAY, mut out_u32)?; .None } catch { e => .Some(e) }
+    assert u_err == .Some(Error.AllocLimitExceeded)
+
+    // Typed Decoder: 30 empty 1-byte strings in WIRE_ARRAY exceed 512B alloc budget
+    let str_enc = Encoder.new()
+    let sm = str_enc.begin_array_field(1u32, WIRE_STRING, 30u64)?
+    let s: u64 = 0u64
+    while s < 30u64 { str_enc.write_string_payload(""); s += 1u64 }
+    str_enc.end_container(sm)
+    let sw = str_enc.view_of()
+    let dec2 = Decoder.new(sw, tight)?
+    let _ = dec2.next_tag(sw)?
+    let out_str = Vec.new<str>()
+    let s_err: Option<Error> = try { dec2.read_string_array(sw, WIRE_ARRAY, mut out_str)?; .None } catch { e => .Some(e) }
+    assert s_err == .Some(Error.AllocLimitExceeded)
+
+    // Typed Decoder: 20 empty-string-key map entries exceed 512B alloc budget
+    let smap_enc = Encoder.new()
+    let smm = smap_enc.begin_map_field(1u32, WIRE_STRING, WIRE_UINT, 20u64)?
+    let k: u64 = 0u64
+    while k < 20u64 {
+        smap_enc.write_string_payload("")
+        smap_enc.write_varint(k)
+        k += 1u64
+    }
+    smap_enc.end_container(smm)
+    let smw = smap_enc.view_of()
+    let dec3 = Decoder.new(smw, tight)?
+    let _ = dec3.next_tag(smw)?
+    let out_map = Map.new<str, u64>()
+    let sm_err: Option<Error> = try { dec3.read_string_u64_map(smw, WIRE_MAP, mut out_map)?; .None } catch { e => .Some(e) }
+    assert sm_err == .Some(Error.AllocLimitExceeded)
+}
+
+test "security: truncated array and map counts fail immediately before allocation" {
+    // 100_000 elements is under DEFAULT_MAX_ELEMENTS but exceeds remaining 0 bytes
+    let arr_enc = Encoder.new()
+    arr_enc.write_tag(1u32, WIRE_ARRAY)
+    let am = arr_enc.begin_container()?
+    arr_enc.write_byte(WIRE_STRING)
+    arr_enc.write_varint(100_000u64)
+    arr_enc.end_container(am)
+    let aw = arr_enc.view_of()
+    let v_err: Option<Error> = try { validate_message(aw, DecodeOptions.standard())?; .None } catch { e => .Some(e) }
+    assert v_err == .Some(Error.Truncated)
+    let b_err: Option<Error> = try { let _ = decode_blind(aw)?; .None } catch { e => .Some(e) }
+    assert b_err == .Some(Error.Truncated)
+    let dec = Decoder.new(aw, DecodeOptions.standard())?
+    let _ = dec.next_tag(aw)?
+    let d_err: Option<Error> = try { let _ = dec.read_array_header(aw, WIRE_ARRAY, WIRE_STRING)?; .None } catch { e => .Some(e) }
+    assert d_err == .Some(Error.Truncated)
+
+    // Same for WIRE_MAP claiming 100_000 entries with 0 remaining bytes
+    let map_enc = Encoder.new()
+    map_enc.write_tag(1u32, WIRE_MAP)
+    let mm = map_enc.begin_container()?
+    map_enc.write_byte(WIRE_STRING)
+    map_enc.write_byte(WIRE_UINT)
+    map_enc.write_varint(100_000u64)
+    map_enc.end_container(mm)
+    let mw = map_enc.view_of()
+    let mv_err: Option<Error> = try { validate_message(mw, DecodeOptions.standard())?; .None } catch { e => .Some(e) }
+    assert mv_err == .Some(Error.Truncated)
+    let mb_err: Option<Error> = try { let _ = decode_blind(mw)?; .None } catch { e => .Some(e) }
+    assert mb_err == .Some(Error.Truncated)
+    let mdec = Decoder.new(mw, DecodeOptions.standard())?
+    let _ = mdec.next_tag(mw)?
+    let md_err: Option<Error> = try { let _ = mdec.read_map_header(mw, WIRE_MAP, WIRE_STRING, WIRE_UINT)?; .None } catch { e => .Some(e) }
+    assert md_err == .Some(Error.Truncated)
+}
+
+test "security: out-of-range decoder pos, span u32 overflow, and invalid end_container mark" {
+    let tiny: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let dec = Decoder.new(tiny, DecodeOptions.standard())?
+    dec.pos = 100u64
+    let r1: Option<Error> = try { let _ = dec.read_fixed32(tiny, WIRE_FIXED32)?; .None } catch { e => .Some(e) }
+    assert r1 == .Some(Error.Truncated)
+    let r2: Option<Error> = try { let _ = dec.read_fixed64(tiny, WIRE_FIXED64)?; .None } catch { e => .Some(e) }
+    assert r2 == .Some(Error.Truncated)
+    let r3: Option<Error> = try { let _ = dec.read_f32(tiny, WIRE_FLOAT32)?; .None } catch { e => .Some(e) }
+    assert r3 == .Some(Error.Truncated)
+    let r4: Option<Error> = try { let _ = dec.read_f64(tiny, WIRE_FLOAT64)?; .None } catch { e => .Some(e) }
+    assert r4 == .Some(Error.Truncated)
+    let r5: Option<Error> = try { let _ = hop_value(tiny, 100u64, WIRE_FIXED32)?; .None } catch { e => .Some(e) }
+    assert r5 == .Some(Error.Truncated)
+    let r6: Option<Error> = try { let _ = hop_value(tiny, 100u64, WIRE_BOOL_FALSE)?; .None } catch { e => .Some(e) }
+    assert r6 == .Some(Error.Truncated)
+
+    // Span base + pos overflow past u32::MAX
+    let s_enc = Encoder.new()
+    s_enc.write_string_field(1u32, "ok")
+    let sw = s_enc.view_of()
+    let sdec = Decoder.new(sw, DecodeOptions.standard())?
+    let _ = sdec.next_tag(sw)?
+    let span_err: Option<Error> = try { let _ = sdec.read_string_span(sw, 4_294_967_295u64, WIRE_STRING)?; .None } catch { e => .Some(e) }
+    assert span_err == .Some(Error.IntegerOverflow)
+
+    // Invalid end_container mark >= pos does not wrap or panic
+    let enc = Encoder.new()
+    enc.write_uint_field(1u32, 7u64)
+    let before_len = enc.len()
+    enc.end_container(999u64)
+    assert enc.len() == before_len
+}
+
+test "security: Opaque duplicate wire-type mismatch, duplicate bad UTF-8, depth=0, and hop_value minimums" {
+    let op = Opaque.new()
+
+    // Duplicate field #1 with conflicting wire types (WIRE_UINT then WIRE_STRING)
+    let conflict = Encoder.new()
+    conflict.write_uint_field(1u32, 42u64)
+    conflict.write_string_field(1u32, "oops")
+    let c_err: Option<Error> = try { let _ = op.find_field(conflict.view_of(), 1u32)?; .None } catch { e => .Some(e) }
+    assert c_err == .Some(Error.WireTypeMismatch)
+
+    // Duplicate WIRE_STRING where earlier occurrence has invalid UTF-8 and later is valid
+    let dup_utf8 = Encoder.new()
+    dup_utf8.write_tag(2u32, WIRE_STRING)
+    dup_utf8.write_varint(2u64)
+    dup_utf8.write_byte(0xFFu8)
+    dup_utf8.write_byte(0xFEu8)
+    dup_utf8.write_string_field(2u32, "valid")
+    let u_err: Option<Error> = try { let _ = op.get_string_slice(dup_utf8.view_of(), 2u32)?; .None } catch { e => .Some(e) }
+    assert u_err == .Some(Error.InvalidUtf8)
+
+    // max_depth = 0 rejects nested Opaque lookups and submsg splices
+    let nested = Encoder.new()
+    let nm = nested.begin_submsg_field(9u32)?
+    nested.write_string_field(3u32, "Berlin")
+    nested.end_container(nm)
+    let zero_depth = Opaque.with_options(DecodeOptions {
+        max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+        max_depth: 0u64,
+        max_elements: DEFAULT_MAX_ELEMENTS,
+        max_alloc_bytes: DEFAULT_MAX_ALLOC_BYTES,
+    })
+    let d1: Option<Error> = try { let _ = zero_depth.get_nested_string_slice(nested.view_of(), 9u32, 3u32)?; .None } catch { e => .Some(e) }
+    assert d1 == .Some(Error.DepthLimitExceeded)
+    let d2: Option<Error> = try { let _ = zero_depth.get_submsg_bytes(nested.view_of(), 9u32)?; .None } catch { e => .Some(e) }
+    assert d2 == .Some(Error.DepthLimitExceeded)
+    let repl = Encoder.new()
+    repl.write_string_field(3u32, "Munich")
+    let out = Encoder.new()
+    let d3: Option<Error> = try { zero_depth.splice_submsg_field(nested.view_of(), 9u32, 3u32, repl.view_of(), mut out)?; .None } catch { e => .Some(e) }
+    assert d3 == .Some(Error.DepthLimitExceeded)
+
+    // Multi-segment splice_submsg_field validates inner Field #0 at depth 2
+    let multi = Encoder.new()
+    let m1 = multi.begin_submsg_field(9u32)?
+    let im = SchemaMeta.with_name("Loc")
+    im.add_field(3u32, "city")
+    multi.write_schema_meta(im)?
+    multi.write_string_field(3u32, "Berlin")
+    multi.end_container(m1)
+    let m2 = multi.begin_submsg_field(9u32)?
+    multi.write_uint_field(4u32, 12u64)
+    multi.end_container(m2)
+    let depth1 = Opaque.with_options(DecodeOptions {
+        max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+        max_depth: 1u64,
+        max_elements: DEFAULT_MAX_ELEMENTS,
+        max_alloc_bytes: DEFAULT_MAX_ALLOC_BYTES,
+    })
+    let md_err: Option<Error> = try { depth1.splice_submsg_field(multi.view_of(), 9u32, 3u32, repl.view_of(), mut out)?; .None } catch { e => .Some(e) }
+    assert md_err == .Some(Error.DepthLimitExceeded)
+
+    // hop_value rejects impossible container lengths (array < 2B, map < 3B, extended < 1B)
+    let bad_arr: [u8; 2] = [0x03u8, 0x00u8] // length 1 (varint 0x03)
+    let h1: Option<Error> = try { let _ = hop_value(bad_arr, 0u64, WIRE_ARRAY)?; .None } catch { e => .Some(e) }
+    assert h1 == .Some(Error.Truncated)
+    let bad_map: [u8; 3] = [0x05u8, 0x00u8, 0x00u8] // length 2 (varint 0x05)
+    let h2: Option<Error> = try { let _ = hop_value(bad_map, 0u64, WIRE_MAP)?; .None } catch { e => .Some(e) }
+    assert h2 == .Some(Error.Truncated)
+    let bad_ext: [u8; 1] = [0x01u8] // length 0 (varint 0x01)
+    let h3: Option<Error> = try { let _ = hop_value(bad_ext, 0u64, WIRE_EXTENDED)?; .None } catch { e => .Some(e) }
+    assert h3 == .Some(Error.Truncated)
+}
+
+test "security: recursive cross-block Field #0 name collisions and array_elem_child depth" {
+    // Two Field #0 blocks whose nested submsgs[1] introduce a name collision
+    let enc = Encoder.new()
+    let c1 = SchemaMeta.with_name("Sub")
+    c1.add_field(1u32, "dup")
+    let r1 = SchemaMeta.with_name("Root")
+    r1.add_submsg(1u32, move c1)
+    enc.write_schema_meta(r1)?
+
+    let c2 = SchemaMeta.with_name("Sub")
+    c2.add_field(2u32, "dup")
+    let r2 = SchemaMeta.with_name("Root")
+    r2.add_submsg(1u32, move c2)
+    enc.write_schema_meta(r2)?
+
+    let blind_col: Option<Error> = try { let _ = decode_blind(enc.view_of())?; .None } catch { e => .Some(e) }
+    assert blind_col == .Some(Error.InvalidSchemaMeta)
+    let val_col: Option<Error> = try { validate_message(enc.view_of(), DecodeOptions.standard())?; .None } catch { e => .Some(e) }
+    assert val_col == .Some(Error.InvalidSchemaMeta)
+
+    // Decoder.array_elem_child increments depth by +2 (matching WIRE_ARRAY + WIRE_SUBMSG)
+    let empty: [u8; 0] = []
+    let dec = Decoder.new(empty, DecodeOptions {
+        max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+        max_depth: 3u64,
+        max_elements: DEFAULT_MAX_ELEMENTS,
+        max_alloc_bytes: DEFAULT_MAX_ALLOC_BYTES,
+    })?
+    let c_depth2 = dec.array_elem_child()?
+    assert c_depth2.depth == 2u64
+    let c_depth3 = c_depth2.child()?
+    assert c_depth3.depth == 3u64
+    let over: Option<Error> = try { let _ = c_depth2.array_elem_child()?; .None } catch { e => .Some(e) }
+    assert over == .Some(Error.DepthLimitExceeded)
+}

@@ -31,6 +31,18 @@ pub fn Decoder.child(parent: Decoder) -> Decoder fails { Error } {
     }
 }
 
+/// Creates a child decoder for a submessage element inside a `WIRE_ARRAY` or `WIRE_MAP`
+/// (+1 for the container, +1 for the submessage element = `depth + 2`).
+pub fn Decoder.array_elem_child(parent: Decoder) -> Decoder fails { Error } {
+    let next_depth: u64 = parent.depth + 2u64
+    parent.budget.check_depth(next_depth)?
+    Decoder {
+        pos: 0u64,
+        depth: next_depth,
+        budget: parent.budget,
+    }
+}
+
 /// Syncs budget consumption back from a child decoder into its parent.
 @inline(always)
 pub fn Decoder.absorb(mut parent: Decoder, child: Decoder) {
@@ -52,7 +64,7 @@ pub fn Decoder.next_tag(mut d: Decoder, data: [u8]) -> Option<Tag> fails { Error
 pub fn Decoder.skip_field(mut d: Decoder, data: [u8], tag: Tag) fails { Error } {
     if tag.field_num == 0u32 {
         let slen: u64 = read_varint(data, mut d.pos)?
-        if slen > data.len() - d.pos { fail Error.Truncated }
+        if d.pos > data.len() || slen > data.len() - d.pos { fail Error.Truncated }
         validate_schema_meta(data[d.pos..d.pos + slen], d.depth + 1u64, mut d.budget)?
         d.pos += slen
         return
@@ -101,7 +113,7 @@ pub fn Decoder.read_bool(d: Decoder, wt: u8) -> bool fails { Error } {
 @overflow(wrap)
 pub fn Decoder.read_fixed32(mut d: Decoder, data: [u8], wt: u8) -> u32 fails { Error } {
     if wt != WIRE_FIXED32 { fail Error.WireTypeMismatch }
-    if data.len() - d.pos < 4u64 { fail Error.Truncated }
+    if d.pos > data.len() || data.len() - d.pos < 4u64 { fail Error.Truncated }
     let v: u32 = std.bytes.load_u32_le(data, d.pos)
     d.pos += 4u64
     v
@@ -111,7 +123,7 @@ pub fn Decoder.read_fixed32(mut d: Decoder, data: [u8], wt: u8) -> u32 fails { E
 @overflow(wrap)
 pub fn Decoder.read_fixed64(mut d: Decoder, data: [u8], wt: u8) -> u64 fails { Error } {
     if wt != WIRE_FIXED64 { fail Error.WireTypeMismatch }
-    if data.len() - d.pos < 8u64 { fail Error.Truncated }
+    if d.pos > data.len() || data.len() - d.pos < 8u64 { fail Error.Truncated }
     let v: u64 = std.bytes.load_u64_le(data, d.pos)
     d.pos += 8u64
     v
@@ -121,7 +133,7 @@ pub fn Decoder.read_fixed64(mut d: Decoder, data: [u8], wt: u8) -> u64 fails { E
 @overflow(wrap)
 pub fn Decoder.read_sfixed32(mut d: Decoder, data: [u8], wt: u8) -> i32 fails { Error } {
     if wt != WIRE_SFIXED32 { fail Error.WireTypeMismatch }
-    if data.len() - d.pos < 4u64 { fail Error.Truncated }
+    if d.pos > data.len() || data.len() - d.pos < 4u64 { fail Error.Truncated }
     let v: i32 = std.bytes.load_u32_le(data, d.pos).to_i32()
     d.pos += 4u64
     v
@@ -131,7 +143,7 @@ pub fn Decoder.read_sfixed32(mut d: Decoder, data: [u8], wt: u8) -> i32 fails { 
 @overflow(wrap)
 pub fn Decoder.read_sfixed64(mut d: Decoder, data: [u8], wt: u8) -> i64 fails { Error } {
     if wt != WIRE_SFIXED64 { fail Error.WireTypeMismatch }
-    if data.len() - d.pos < 8u64 { fail Error.Truncated }
+    if d.pos > data.len() || data.len() - d.pos < 8u64 { fail Error.Truncated }
     let v: i64 = std.bytes.load_u64_le(data, d.pos).to_i64()
     d.pos += 8u64
     v
@@ -141,7 +153,7 @@ pub fn Decoder.read_sfixed64(mut d: Decoder, data: [u8], wt: u8) -> i64 fails { 
 @overflow(wrap)
 pub fn Decoder.read_f32(mut d: Decoder, data: [u8], wt: u8) -> f32 fails { Error } {
     if wt != WIRE_FLOAT32 { fail Error.WireTypeMismatch }
-    if data.len() - d.pos < 4u64 { fail Error.Truncated }
+    if d.pos > data.len() || data.len() - d.pos < 4u64 { fail Error.Truncated }
     let v: f32 = std.f32.from_bits(std.bytes.load_u32_le(data, d.pos))
     d.pos += 4u64
     v
@@ -151,7 +163,7 @@ pub fn Decoder.read_f32(mut d: Decoder, data: [u8], wt: u8) -> f32 fails { Error
 @overflow(wrap)
 pub fn Decoder.read_f64(mut d: Decoder, data: [u8], wt: u8) -> f64 fails { Error } {
     if wt != WIRE_FLOAT64 { fail Error.WireTypeMismatch }
-    if data.len() - d.pos < 8u64 { fail Error.Truncated }
+    if d.pos > data.len() || data.len() - d.pos < 8u64 { fail Error.Truncated }
     let v: f64 = std.f64.from_bits(std.bytes.load_u64_le(data, d.pos))
     d.pos += 8u64
     v
@@ -162,7 +174,7 @@ pub fn Decoder.read_f64(mut d: Decoder, data: [u8], wt: u8) -> f64 fails { Error
 pub fn Decoder.read_string(mut d: Decoder, data: [u8], wt: u8) -> str fails { Error } {
     if wt != WIRE_STRING { fail Error.WireTypeMismatch }
     let slen: u64 = read_varint(data, mut d.pos)?
-    if slen > data.len() - d.pos { fail Error.Truncated }
+    if d.pos > data.len() || slen > data.len() - d.pos { fail Error.Truncated }
     d.budget.charge_alloc(slen)?
     let s = try { std.bytes.to_str(data[d.pos..d.pos + slen])? } catch { std.Malformed { .. } => fail Error.InvalidUtf8 }
     d.pos += slen
@@ -175,9 +187,15 @@ pub fn Decoder.read_string(mut d: Decoder, data: [u8], wt: u8) -> str fails { Er
 pub fn Decoder.read_string_span(mut d: Decoder, data: [u8], base: u64, wt: u8) -> std.bytes.Span fails { Error } {
     if wt != WIRE_STRING { fail Error.WireTypeMismatch }
     let slen: u64 = read_varint(data, mut d.pos)?
-    if slen > data.len() - d.pos { fail Error.Truncated }
-    validate_utf8_slice(data[d.pos..d.pos + slen])?
+    if d.pos > data.len() || slen > data.len() - d.pos { fail Error.Truncated }
+    if base > 4_294_967_295u64 || d.pos > 4_294_967_295u64 || slen > 4_294_967_295u64 {
+        fail Error.IntegerOverflow
+    }
     let off: u64 = base + d.pos
+    if off > 4_294_967_295u64 {
+        fail Error.IntegerOverflow
+    }
+    validate_utf8_slice(data[d.pos..d.pos + slen])?
     d.pos += slen
     std.bytes.Span { off: off.to_u32(), len: slen.to_u32() }
 }
@@ -187,7 +205,7 @@ pub fn Decoder.read_string_span(mut d: Decoder, data: [u8], base: u64, wt: u8) -
 pub fn Decoder.read_bytes(mut d: Decoder, data: [u8], wt: u8) -> Vec<u8> fails { Error } {
     if wt != WIRE_BYTES { fail Error.WireTypeMismatch }
     let blen: u64 = read_varint(data, mut d.pos)?
-    if blen > data.len() - d.pos { fail Error.Truncated }
+    if d.pos > data.len() || blen > data.len() - d.pos { fail Error.Truncated }
     d.budget.charge_alloc(blen)?
     let out = Vec.with_capacity<u8>(bounded_reserve(blen))
     if blen > 0u64 {
@@ -202,7 +220,7 @@ pub fn Decoder.read_bytes(mut d: Decoder, data: [u8], wt: u8) -> Vec<u8> fails {
 pub fn Decoder.read_submsg_slice(mut d: Decoder, data: [u8], wt: u8) -> [u8] fails { Error } {
     if wt != WIRE_SUBMSG { fail Error.WireTypeMismatch }
     let slen: u64 = read_varint(data, mut d.pos)?
-    if slen > data.len() - d.pos { fail Error.Truncated }
+    if d.pos > data.len() || slen > data.len() - d.pos { fail Error.Truncated }
     let slice = data[d.pos..d.pos + slen]
     d.pos += slen
     slice
@@ -225,7 +243,7 @@ pub fn Decoder.read_array_header(mut d: Decoder, data: [u8], wt: u8, expected_el
     if wt != WIRE_ARRAY { fail Error.WireTypeMismatch }
     d.budget.check_depth(d.depth + 1u64)?
     let alen: u64 = read_varint(data, mut d.pos)?
-    if alen > data.len() - d.pos { fail Error.Truncated }
+    if d.pos > data.len() || alen > data.len() - d.pos { fail Error.Truncated }
     let aend: u64 = d.pos + alen
     if d.pos >= aend { fail Error.Truncated }
     let elem_wt: u8 = data[d.pos]
@@ -235,6 +253,7 @@ pub fn Decoder.read_array_header(mut d: Decoder, data: [u8], wt: u8, expected_el
     }
     let count: u64 = read_varint(data[0u64..aend], mut d.pos)?
     d.budget.charge_elements(count)?
+    if count > aend - d.pos { fail Error.Truncated }
     ArrayHeader { elem_wt, count, end: aend }
 }
 
@@ -252,7 +271,7 @@ pub fn Decoder.read_map_header(mut d: Decoder, data: [u8], wt: u8, expected_key_
     if wt != WIRE_MAP { fail Error.WireTypeMismatch }
     d.budget.check_depth(d.depth + 1u64)?
     let mlen: u64 = read_varint(data, mut d.pos)?
-    if mlen > data.len() - d.pos { fail Error.Truncated }
+    if d.pos > data.len() || mlen > data.len() - d.pos { fail Error.Truncated }
     let mend: u64 = d.pos + mlen
     if mend - d.pos < 2u64 { fail Error.Truncated }
     let key_wt: u8 = data[d.pos]
@@ -263,12 +282,14 @@ pub fn Decoder.read_map_header(mut d: Decoder, data: [u8], wt: u8, expected_key_
     }
     let count: u64 = read_varint(data[0u64..mend], mut d.pos)?
     d.budget.charge_elements(count)?
+    if count > ((mend - d.pos) >> 1u64) { fail Error.Truncated }
     MapHeader { key_wt, val_wt, count, end: mend }
 }
 
 @overflow(wrap)
 pub fn Decoder.read_u32_array(mut d: Decoder, data: [u8], wt: u8, mut out: Vec<u32>) fails { Error } {
     let hdr: ArrayHeader = d.read_array_header(data, wt, WIRE_UINT)?
+    d.budget.charge_alloc(hdr.count * 4u64)?
     let cap_add: u64 = bounded_reserve(hdr.count)
     if out.len() + cap_add > out.cap() {
         out.reserve(cap_add)
@@ -286,6 +307,7 @@ pub fn Decoder.read_u32_array(mut d: Decoder, data: [u8], wt: u8, mut out: Vec<u
 @overflow(wrap)
 pub fn Decoder.read_string_array(mut d: Decoder, data: [u8], wt: u8, mut out: Vec<str>) fails { Error } {
     let hdr: ArrayHeader = d.read_array_header(data, wt, WIRE_STRING)?
+    d.budget.charge_alloc(hdr.count * 24u64)?
     let cap_add: u64 = bounded_reserve(hdr.count)
     if out.len() + cap_add > out.cap() {
         out.reserve(cap_add)
@@ -306,6 +328,7 @@ pub fn Decoder.read_string_array(mut d: Decoder, data: [u8], wt: u8, mut out: Ve
 @overflow(wrap)
 pub fn Decoder.read_string_u64_map(mut d: Decoder, data: [u8], wt: u8, mut out: Map<str, u64>) fails { Error } {
     let hdr: MapHeader = d.read_map_header(data, wt, WIRE_STRING, WIRE_UINT)?
+    d.budget.charge_alloc(hdr.count * 32u64)?
     let i: u64 = 0u64
     while i < hdr.count {
         let klen: u64 = read_varint(data[0u64..hdr.end], mut d.pos)?

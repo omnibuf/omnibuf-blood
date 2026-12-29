@@ -272,7 +272,7 @@ impl omnibuf.Message for TestAllTypes {
                         if slen > hdr.end - dec.pos { fail omnibuf.Error.Truncated }
                         let elem_slice = data[dec.pos..dec.pos + slen]
                         dec.pos += slen
-                        let child = dec.child()?
+                        let child = dec.array_elem_child()?
                         let elem = AllTypesSubMsg {}
                         submsg_merge(mut elem, elem_slice, mut child)?
                         dec.absorb(child)
@@ -487,7 +487,7 @@ impl omnibuf.Message for PeerUpdate {
                         if slen > hdr.end - dec.pos { fail omnibuf.Error.Truncated }
                         let elem_slice = data[dec.pos..dec.pos + slen]
                         dec.pos += slen
-                        let child = dec.child()?
+                        let child = dec.array_elem_child()?
                         let elem = Neighbor {}
                         neighbor_merge(mut elem, elem_slice, mut child)?
                         dec.absorb(child)
@@ -575,7 +575,7 @@ priv fn tree_merge(mut msg: TreeNode, data: [u8], mut dec: omnibuf.Decoder) fail
                     if slen > hdr.end - dec.pos { fail omnibuf.Error.Truncated }
                     let elem_slice = data[dec.pos..dec.pos + slen]
                     dec.pos += slen
-                    let child = dec.child()?
+                    let child = dec.array_elem_child()?
                     let elem = TreeNode {}
                     tree_merge(mut elem, elem_slice, mut child)?
                     dec.absorb(child)
@@ -592,7 +592,7 @@ priv fn tree_merge(mut msg: TreeNode, data: [u8], mut dec: omnibuf.Decoder) fail
                     if slen > hdr.end - dec.pos { fail omnibuf.Error.Truncated }
                     let elem_slice = data[dec.pos..dec.pos + slen]
                     dec.pos += slen
-                    let child = dec.child()?
+                    let child = dec.array_elem_child()?
                     let elem = TreeNode {}
                     tree_merge(mut elem, elem_slice, mut child)?
                     dec.absorb(child)
@@ -731,7 +731,7 @@ priv fn server_merge(mut msg: NestedServer, data: [u8], mut dec: omnibuf.Decoder
                     if slen > hdr.end - dec.pos { fail omnibuf.Error.Truncated }
                     let elem_slice = data[dec.pos..dec.pos + slen]
                     dec.pos += slen
-                    let child = dec.child()?
+                    let child = dec.array_elem_child()?
                     let elem = NestedNIC {}
                     nic_merge(mut elem, elem_slice, mut child)?
                     dec.absorb(child)
@@ -775,7 +775,7 @@ priv fn rack_merge(mut msg: NestedRack, data: [u8], mut dec: omnibuf.Decoder) fa
                     if slen > hdr.end - dec.pos { fail omnibuf.Error.Truncated }
                     let elem_slice = data[dec.pos..dec.pos + slen]
                     dec.pos += slen
-                    let child = dec.child()?
+                    let child = dec.array_elem_child()?
                     let elem = NestedServer {}
                     server_merge(mut elem, elem_slice, mut child)?
                     dec.absorb(child)
@@ -851,7 +851,7 @@ impl omnibuf.Message for NestedCluster {
                         if slen > hdr.end - dec.pos { fail omnibuf.Error.Truncated }
                         let elem_slice = data[dec.pos..dec.pos + slen]
                         dec.pos += slen
-                        let child = dec.child()?
+                        let child = dec.array_elem_child()?
                         let elem = NestedRack {}
                         rack_merge(mut elem, elem_slice, mut child)?
                         dec.absorb(child)
