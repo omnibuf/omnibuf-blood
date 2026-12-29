@@ -289,7 +289,7 @@ pub fn Decoder.read_map_header(mut d: Decoder, data: [u8], wt: u8, expected_key_
 @overflow(wrap)
 pub fn Decoder.read_u32_array(mut d: Decoder, data: [u8], wt: u8, mut out: Vec<u32>) fails { Error } {
     let hdr: ArrayHeader = d.read_array_header(data, wt, WIRE_UINT)?
-    d.budget.charge_alloc(hdr.count * 4u64)?
+    d.budget.charge_alloc_items(hdr.count, 4u64)?
     let cap_add: u64 = bounded_reserve(hdr.count)
     if out.len() + cap_add > out.cap() {
         out.reserve(cap_add)
@@ -307,7 +307,7 @@ pub fn Decoder.read_u32_array(mut d: Decoder, data: [u8], wt: u8, mut out: Vec<u
 @overflow(wrap)
 pub fn Decoder.read_string_array(mut d: Decoder, data: [u8], wt: u8, mut out: Vec<str>) fails { Error } {
     let hdr: ArrayHeader = d.read_array_header(data, wt, WIRE_STRING)?
-    d.budget.charge_alloc(hdr.count * 24u64)?
+    d.budget.charge_alloc_items(hdr.count, 24u64)?
     let cap_add: u64 = bounded_reserve(hdr.count)
     if out.len() + cap_add > out.cap() {
         out.reserve(cap_add)
@@ -328,7 +328,7 @@ pub fn Decoder.read_string_array(mut d: Decoder, data: [u8], wt: u8, mut out: Ve
 @overflow(wrap)
 pub fn Decoder.read_string_u64_map(mut d: Decoder, data: [u8], wt: u8, mut out: Map<str, u64>) fails { Error } {
     let hdr: MapHeader = d.read_map_header(data, wt, WIRE_STRING, WIRE_UINT)?
-    d.budget.charge_alloc(hdr.count * 32u64)?
+    d.budget.charge_alloc_items(hdr.count, 32u64)?
     let i: u64 = 0u64
     while i < hdr.count {
         let klen: u64 = read_varint(data[0u64..hdr.end], mut d.pos)?

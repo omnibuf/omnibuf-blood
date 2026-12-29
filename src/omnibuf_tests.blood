@@ -518,3 +518,185 @@ test "security: recursive cross-block Field #0 name collisions and array_elem_ch
     let over: Option<Error> = try { let _ = c_depth2.array_elem_child()?; .None } catch { e => .Some(e) }
     assert over == .Some(Error.DepthLimitExceeded)
 }
+
+test "security: empty WIRE_ARRAY of WIRE_MAP merges with string-key maps and still rejects mismatched concrete map keys" {
+    // Occurrence 1: empty WIRE_ARRAY with elem_wt = WIRE_MAP
+    // Occurrence 2: 1-element WIRE_ARRAY of WIRE_MAP<WIRE_STRING, WIRE_UINT>
+    let ok_enc = Encoder.new()
+    let a1 = ok_enc.begin_array_field(1u32, WIRE_MAP, 0u64)?
+    ok_enc.end_container(a1)
+    let a2 = ok_enc.begin_array_field(1u32, WIRE_MAP, 1u64)?
+    let m_body = ok_enc.begin_container()?
+    ok_enc.write_byte(WIRE_STRING)
+    ok_enc.write_byte(WIRE_UINT)
+    ok_enc.write_varint(1u64)
+    ok_enc.write_string_payload("k")
+    ok_enc.write_varint(42u64)
+    ok_enc.end_container(m_body)
+    ok_enc.end_container(a2)
+    let js = decode_blind_json(ok_enc.view_of())?
+    assert js == "{\"field_1\":[{\"k\":42}]}"
+
+    // Occurrence 3 with mismatched concrete key_wt (WIRE_UINT vs WIRE_STRING) must fail
+    let bad_enc = Encoder.new()
+    bad_enc.write_raw_bytes(ok_enc.view_of())
+    let a3 = bad_enc.begin_array_field(1u32, WIRE_MAP, 1u64)?
+    let m_bad = bad_enc.begin_container()?
+    bad_enc.write_byte(WIRE_UINT)
+    bad_enc.write_byte(WIRE_UINT)
+    bad_enc.write_varint(1u64)
+    bad_enc.write_varint(1u64)
+    bad_enc.write_varint(99u64)
+    bad_enc.end_container(m_bad)
+    bad_enc.end_container(a3)
+    let mismatch: Option<Error> = try { let _ = decode_blind(bad_enc.view_of())?; .None } catch { e => .Some(e) }
+    assert mismatch == .Some(Error.WireTypeMismatch)
+}
+
+test "security: JSON control-char 6x expansion and Base64 expansion respect max_alloc_bytes" {
+    // 200 NUL bytes (valid UTF-8) pass 512B decode budget, but expand to 1,202 bytes in JSON
+    let raw_nuls = std.bytes.Bytes.zeroed(200u64)
+    let nul_str: str = std.bytes.Bytes.into_str(move raw_nuls)?
+    let enc = Encoder.new()
+    enc.write_string_field(1u32, nul_str)
+
+    let tight = DecodeOptions {
+        max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+        max_depth: MAX_NESTING_DEPTH,
+        max_elements: DEFAULT_MAX_ELEMENTS,
+        max_alloc_bytes: 512u64,
+    }
+    let decoded_ok = decode_blind_with_options(enc.view_of(), tight)?
+    assert decoded_ok.len() == 1u64
+    let json_err: Option<Error> = try { let _ = decode_blind_json_with_options(enc.view_of(), tight)?; .None } catch { e => .Some(e) }
+    assert json_err == .Some(Error.AllocLimitExceeded)
+
+    // 420 raw bytes pass 512B decode budget, but Base64 expands to 562 bytes + key overhead
+    let raw_bin = std.bytes.Bytes.zeroed(420u64)
+    let bin_enc = Encoder.new()
+    bin_enc.write_bytes_field(1u32, raw_bin.view_range(0u64, 420u64))
+    let b64_err: Option<Error> = try { let _ = decode_blind_json_with_options(bin_enc.view_of(), tight)?; .None } catch { e => .Some(e) }
+    assert b64_err == .Some(Error.AllocLimitExceeded)
+}
+
+test "security: DecodeBudget.charge_alloc_items rejects u64 multiplication overflow" {
+    let b = DecodeBudget.from_options(DecodeOptions.standard())
+    let err: Option<Error> = try { b.charge_alloc_items(18_446_744_073_709_551_615u64, 32u64)?; .None } catch { e => .Some(e) }
+    assert err == .Some(Error.AllocLimitExceeded)
+    assert b.remaining_alloc_bytes == DEFAULT_MAX_ALLOC_BYTES
+}
+
+test "security: Opaque cross-block Field #0 collisions, splice_raw type conflict, and non-triple-charged multi-segment splice" {
+    let op = Opaque.new()
+
+    // Two top-level Field #0 blocks colliding on field name "dup"
+    let col = Encoder.new()
+    let m1 = SchemaMeta.with_name("M")
+    m1.add_field(1u32, "dup")
+    col.write_schema_meta(m1)?
+    let m2 = SchemaMeta.with_name("M")
+    m2.add_field(2u32, "dup")
+    col.write_schema_meta(m2)?
+    col.write_string_field(1u32, "hello")
+
+    let e1: Option<Error> = try { let _ = op.find_field(col.view_of(), 1u32)?; .None } catch { e => .Some(e) }
+    assert e1 == .Some(Error.InvalidSchemaMeta)
+    let e2: Option<Error> = try { let _ = op.get_string_slice(col.view_of(), 1u32)?; .None } catch { e => .Some(e) }
+    assert e2 == .Some(Error.InvalidSchemaMeta)
+    let out = Encoder.new()
+    let e3: Option<Error> = try { op.splice_string(col.view_of(), 1u32, "world", mut out)?; .None } catch { e => .Some(e) }
+    assert e3 == .Some(Error.InvalidSchemaMeta)
+
+    // Cross-segment inner Field #0 collision in get_submsg_bytes
+    let seg_col = Encoder.new()
+    let s1 = seg_col.begin_submsg_field(5u32)?
+    let im1 = SchemaMeta.with_name("Inner")
+    im1.add_field(1u32, "dup")
+    seg_col.write_schema_meta(im1)?
+    seg_col.write_string_field(1u32, "a")
+    seg_col.end_container(s1)
+    let s2 = seg_col.begin_submsg_field(5u32)?
+    let im2 = SchemaMeta.with_name("Inner")
+    im2.add_field(2u32, "dup")
+    seg_col.write_schema_meta(im2)?
+    seg_col.write_string_field(2u32, "b")
+    seg_col.end_container(s2)
+    let e4: Option<Error> = try { let _ = op.get_submsg_bytes(seg_col.view_of(), 5u32)?; .None } catch { e => .Some(e) }
+    assert e4 == .Some(Error.InvalidSchemaMeta)
+
+    // splice_raw rejects conflicting wire types across duplicate occurrences of target field
+    let dup_wt = Encoder.new()
+    dup_wt.write_uint_field(3u32, 1u64)
+    dup_wt.write_string_field(3u32, "conflict")
+    let e5: Option<Error> = try { op.splice_u64(dup_wt.view_of(), 3u32, 2u64, mut out)?; .None } catch { e => .Some(e) }
+    assert e5 == .Some(Error.WireTypeMismatch)
+
+    // splice_string rejects invalid field_num = 0 upfront
+    let e6: Option<Error> = try { op.splice_string(dup_wt.view_of(), 0u32, "bad", mut out)?; .None } catch { e => .Some(e) }
+    assert e6 == .Some(Error.InvalidFieldNumber)
+
+    // Multi-segment splice_submsg_field succeeds under a tight element budget (no 3x overcharging)
+    let multi = Encoder.new()
+    let k: u32 = 1u32
+    while k <= 8u32 {
+        multi.write_uint_field(k, k.to_u64())
+        k += 1u32
+    }
+    let ms1 = multi.begin_submsg_field(9u32)?
+    multi.write_string_field(1u32, "eu")
+    multi.write_string_field(2u32, "old")
+    multi.end_container(ms1)
+    let ms2 = multi.begin_submsg_field(9u32)?
+    multi.write_uint_field(3u32, 42u64)
+    multi.end_container(ms2)
+
+    // 10 outer fields + 3 inner fields = 13 total elements; budget of 16 must succeed!
+    let tight_op = Opaque.with_options(DecodeOptions {
+        max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+        max_depth: MAX_NESTING_DEPTH,
+        max_elements: 16u64,
+        max_alloc_bytes: DEFAULT_MAX_ALLOC_BYTES,
+    })
+    let repl = Encoder.new()
+    repl.write_string_field(2u32, "new")
+    tight_op.splice_submsg_field(multi.view_of(), 9u32, 2u32, repl.view_of(), mut out)?
+    let got = op.get_nested_string_slice(out.view_of(), 9u32, 2u32)?
+    assert std.bytes.eq(got, "new")
+}
+
+test "security: unknown submsg field inside Field #0 uses exact depth (not depth+1)" {
+    let enc = Encoder.new()
+    let f0 = enc.begin_submsg_field(0u32)?
+    let unk = enc.begin_submsg_field(99u32)?
+    enc.write_uint_field(1u32, 7u64)
+    enc.end_container(unk)
+    enc.end_container(f0)
+
+    // Top-level message (0) -> Field #0 (1) -> unknown submsg #99 (2): max_depth = 2 must succeed, 1 must fail.
+    let opts_ok = DecodeOptions {
+        max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+        max_depth: 2u64,
+        max_elements: DEFAULT_MAX_ELEMENTS,
+        max_alloc_bytes: DEFAULT_MAX_ALLOC_BYTES,
+    }
+    validate_message(enc.view_of(), opts_ok)?
+    let opts_fail = DecodeOptions {
+        max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+        max_depth: 1u64,
+        max_elements: DEFAULT_MAX_ELEMENTS,
+        max_alloc_bytes: DEFAULT_MAX_ALLOC_BYTES,
+    }
+    let err: Option<Error> = try { validate_message(enc.view_of(), opts_fail)?; .None } catch { e => .Some(e) }
+    assert err == .Some(Error.DepthLimitExceeded)
+}
+
+test "security: blind decode rejects explicit Field #0 name colliding with synthetic field_N fallback" {
+    let enc = Encoder.new()
+    let m = SchemaMeta.with_name("SyntheticCollision")
+    m.add_field(1u32, "field_2")
+    enc.write_schema_meta(m)?
+    enc.write_uint_field(1u32, 10u64)
+    enc.write_uint_field(2u32, 20u64)
+    let err: Option<Error> = try { let _ = decode_blind(enc.view_of())?; .None } catch { e => .Some(e) }
+    assert err == .Some(Error.InvalidSchemaMeta)
+}

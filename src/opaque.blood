@@ -32,9 +32,27 @@ priv fn opaque_canonical_wt(wt: u8) -> u8 {
     if wt == WIRE_BOOL_TRUE { WIRE_BOOL_FALSE } else { wt }
 }
 
-/// Validates packet framing up to `field_num` (and validates every Field #0 encountered)
-/// returning the last occurrence of `field_num` (last-write-wins), while rejecting
-/// wire-type mismatches across duplicate occurrences of `field_num`.
+priv fn absorb_field0(
+    block_data: [u8],
+    depth: u64,
+    mut budget: DecodeBudget,
+    mut merged_meta: SchemaMeta,
+    mut meta_blocks: u64,
+) fails { Error } {
+    let block = decode_schema_meta(block_data, depth, mut budget)?
+    meta_blocks += 1u64
+    merge_schema_meta_in_place(mut merged_meta, move block)
+}
+
+priv fn finish_field0(merged_meta: SchemaMeta, meta_blocks: u64) fails { Error } {
+    if meta_blocks > 1u64 {
+        check_schema_meta_collisions(merged_meta)?
+    }
+}
+
+/// Validates packet framing up to `field_num` (and validates every Field #0 encountered,
+/// including cross-block name collisions) returning the last occurrence of `field_num`
+/// (last-write-wins), while rejecting wire-type mismatches across duplicate occurrences.
 @overflow(wrap)
 pub fn Opaque.find_field(o: Opaque, data: [u8], field_num: u32) -> Option<OpaqueField> fails { Error } {
     if data.len() > o.opts.max_message_bytes {
@@ -44,6 +62,8 @@ pub fn Opaque.find_field(o: Opaque, data: [u8], field_num: u32) -> Option<Opaque
     let pos: u64 = 0u64
     let n: u64 = data.len()
     let found: Option<OpaqueField> = .None
+    let merged_meta = SchemaMeta.empty()
+    let meta_blocks: u64 = 0u64
     while pos < n {
         let tag_off: u64 = pos
         let tag: Tag = read_tag(data, mut pos)?
@@ -52,7 +72,7 @@ pub fn Opaque.find_field(o: Opaque, data: [u8], field_num: u32) -> Option<Opaque
         if tag.field_num == 0u32 {
             let slen: u64 = read_varint(data, mut pos)?
             if slen > n - pos { fail Error.Truncated }
-            validate_schema_meta(data[pos..pos + slen], 1u64, mut budget)?
+            absorb_field0(data[pos..pos + slen], 1u64, mut budget, mut merged_meta, mut meta_blocks)?
             pos += slen
         } else {
             let next_pos: u64 = hop_value(data, pos, tag.wire_type)?
@@ -73,6 +93,7 @@ pub fn Opaque.find_field(o: Opaque, data: [u8], field_num: u32) -> Option<Opaque
             pos = next_pos
         }
     }
+    finish_field0(merged_meta, meta_blocks)?
     found
 }
 
@@ -169,13 +190,15 @@ pub fn Opaque.get_string_slice(o: Opaque, data: [u8], field_num: u32) -> [u8] fa
     let found_off: u64 = 0u64
     let found_len: u64 = 0u64
     let has_found: bool = false
+    let merged_meta = SchemaMeta.empty()
+    let meta_blocks: u64 = 0u64
     while pos < n {
         let tag: Tag = read_tag(data, mut pos)?
         budget.charge_elements(1u64)?
         if tag.field_num == 0u32 {
             let slen: u64 = read_varint(data, mut pos)?
             if slen > n - pos { fail Error.Truncated }
-            validate_schema_meta(data[pos..pos + slen], 1u64, mut budget)?
+            absorb_field0(data[pos..pos + slen], 1u64, mut budget, mut merged_meta, mut meta_blocks)?
             pos += slen
         } else if tag.field_num == field_num {
             if tag.wire_type != WIRE_STRING { fail Error.WireTypeMismatch }
@@ -190,6 +213,7 @@ pub fn Opaque.get_string_slice(o: Opaque, data: [u8], field_num: u32) -> [u8] fa
             pos = hop_value(data, pos, tag.wire_type)?
         }
     }
+    finish_field0(merged_meta, meta_blocks)?
     if !has_found { fail Error.FieldNotFound }
     data[found_off..found_off + found_len]
 }
@@ -223,16 +247,20 @@ pub fn Opaque.get_submsg_bytes(o: Opaque, data: [u8], field_num: u32) -> Vec<u8>
 @overflow(wrap)
 priv fn get_submsg_bytes_with_budget(data: [u8], field_num: u32, mut budget: DecodeBudget) -> Vec<u8> fails { Error } {
     let out = Vec.new<u8>()
-    let found: bool = false
+    let seg_count: u64 = 0u64
     let pos: u64 = 0u64
     let n: u64 = data.len()
+    let outer_meta = SchemaMeta.empty()
+    let outer_meta_blocks: u64 = 0u64
+    let inner_meta = SchemaMeta.empty()
+    let inner_meta_blocks: u64 = 0u64
     while pos < n {
         let tag: Tag = read_tag(data, mut pos)?
         budget.charge_elements(1u64)?
         if tag.field_num == 0u32 {
             let slen: u64 = read_varint(data, mut pos)?
             if slen > n - pos { fail Error.Truncated }
-            validate_schema_meta(data[pos..pos + slen], 1u64, mut budget)?
+            absorb_field0(data[pos..pos + slen], 1u64, mut budget, mut outer_meta, mut outer_meta_blocks)?
             pos += slen
         } else if tag.field_num == field_num {
             if tag.wire_type != WIRE_SUBMSG { fail Error.WireTypeMismatch }
@@ -241,15 +269,31 @@ priv fn get_submsg_bytes_with_budget(data: [u8], field_num: u32, mut budget: Dec
             if slen > n - pos { fail Error.Truncated }
             let seg = data[pos..pos + slen]
             validate_message_inner(seg, 1u64, mut budget)?
+            // Collect top-level Field #0 blocks across segments to detect cross-segment collisions.
+            let sp: u64 = 0u64
+            let sn: u64 = seg.len()
+            while sp < sn {
+                let stag: Tag = read_tag(seg, mut sp)?
+                if stag.field_num == 0u32 {
+                    let mlen: u64 = read_varint(seg, mut sp)?
+                    if mlen > sn - sp { fail Error.Truncated }
+                    absorb_field0(seg[sp..sp + mlen], 2u64, mut budget, mut inner_meta, mut inner_meta_blocks)?
+                    sp += mlen
+                } else {
+                    sp = hop_value(seg, sp, stag.wire_type)?
+                }
+            }
             budget.charge_alloc(slen)?
             out.push_bytes(seg)
-            found = true
+            seg_count += 1u64
             pos += slen
         } else {
             pos = hop_value(data, pos, tag.wire_type)?
         }
     }
-    if !found { fail Error.FieldNotFound }
+    finish_field0(outer_meta, outer_meta_blocks)?
+    finish_field0(inner_meta, inner_meta_blocks)?
+    if seg_count == 0u64 { fail Error.FieldNotFound }
     out
 }
 
@@ -266,13 +310,17 @@ pub fn Opaque.get_nested_string_slice(o: Opaque, data: [u8], outer_fnum: u32, in
     let found_off: u64 = 0u64
     let found_len: u64 = 0u64
     let has_found: bool = false
+    let outer_meta = SchemaMeta.empty()
+    let outer_meta_blocks: u64 = 0u64
+    let inner_meta = SchemaMeta.empty()
+    let inner_meta_blocks: u64 = 0u64
     while pos < n {
         let tag: Tag = read_tag(data, mut pos)?
         budget.charge_elements(1u64)?
         if tag.field_num == 0u32 {
             let slen: u64 = read_varint(data, mut pos)?
             if slen > n - pos { fail Error.Truncated }
-            validate_schema_meta(data[pos..pos + slen], 1u64, mut budget)?
+            absorb_field0(data[pos..pos + slen], 1u64, mut budget, mut outer_meta, mut outer_meta_blocks)?
             pos += slen
         } else if tag.field_num == outer_fnum {
             if tag.wire_type != WIRE_SUBMSG { fail Error.WireTypeMismatch }
@@ -289,7 +337,7 @@ pub fn Opaque.get_nested_string_slice(o: Opaque, data: [u8], outer_fnum: u32, in
                 if stag.field_num == 0u32 {
                     let mlen: u64 = read_varint(sub, mut sp)?
                     if mlen > sn - sp { fail Error.Truncated }
-                    validate_schema_meta(sub[sp..sp + mlen], 2u64, mut budget)?
+                    absorb_field0(sub[sp..sp + mlen], 2u64, mut budget, mut inner_meta, mut inner_meta_blocks)?
                     sp += mlen
                 } else if stag.field_num == inner_fnum {
                     if stag.wire_type != WIRE_STRING { fail Error.WireTypeMismatch }
@@ -309,6 +357,8 @@ pub fn Opaque.get_nested_string_slice(o: Opaque, data: [u8], outer_fnum: u32, in
             pos = hop_value(data, pos, tag.wire_type)?
         }
     }
+    finish_field0(outer_meta, outer_meta_blocks)?
+    finish_field0(inner_meta, inner_meta_blocks)?
     if !has_found { fail Error.FieldNotFound }
     data[found_off..found_off + found_len]
 }
@@ -346,6 +396,9 @@ priv fn splice_raw_with_budget(
     let n: u64 = packet.len()
     let copy_start: u64 = 0u64
     let emitted: bool = false
+    let seen_wt: Option<u8> = .None
+    let merged_meta = SchemaMeta.empty()
+    let meta_blocks: u64 = 0u64
 
     while pos < n {
         let tag_off: u64 = pos
@@ -354,12 +407,19 @@ priv fn splice_raw_with_budget(
         let next_pos: u64 = if tag.field_num == 0u32 {
             let slen: u64 = read_varint(packet, mut pos)?
             if slen > n - pos { fail Error.Truncated }
-            validate_schema_meta(packet[pos..pos + slen], meta_depth, mut budget)?
+            absorb_field0(packet[pos..pos + slen], meta_depth, mut budget, mut merged_meta, mut meta_blocks)?
             pos + slen
         } else {
             hop_value(packet, pos, tag.wire_type)?
         }
         if tag.field_num == field_num {
+            if seen_wt is .Some(prev_wt) {
+                if opaque_canonical_wt(prev_wt) != opaque_canonical_wt(tag.wire_type) {
+                    fail Error.WireTypeMismatch
+                }
+            } else {
+                seen_wt = .Some(tag.wire_type)
+            }
             if tag_off > copy_start {
                 out.write_raw_bytes(packet[copy_start..tag_off])
             }
@@ -371,6 +431,7 @@ priv fn splice_raw_with_budget(
         }
         pos = next_pos
     }
+    finish_field0(merged_meta, meta_blocks)?
 
     if n > copy_start {
         out.write_raw_bytes(packet[copy_start..n])
@@ -383,6 +444,9 @@ priv fn splice_raw_with_budget(
 /// Convenience helper: surgically replaces a `uint64` field (`WIRE_UINT`) in `packet`.
 @overflow(wrap)
 pub fn Opaque.splice_u64(o: Opaque, packet: [u8], field_num: u32, value: u64, mut out: Encoder) fails { Error } {
+    if field_num == 0u32 || field_num > MAX_FIELD_NUMBER {
+        fail Error.InvalidFieldNumber
+    }
     let tmp = Encoder.with_capacity(32u64)
     tmp.write_uint_field(field_num, value)
     o.splice_raw(packet, field_num, tmp.view_of(), mut out)?
@@ -391,6 +455,9 @@ pub fn Opaque.splice_u64(o: Opaque, packet: [u8], field_num: u32, value: u64, mu
 /// Convenience helper: surgically replaces a `string` field (`WIRE_STRING`) in `packet`.
 @overflow(wrap)
 pub fn Opaque.splice_string(o: Opaque, packet: [u8], field_num: u32, value: str, mut out: Encoder) fails { Error } {
+    if field_num == 0u32 || field_num > MAX_FIELD_NUMBER {
+        fail Error.InvalidFieldNumber
+    }
     let vbytes: [u8] = value
     let tmp = Encoder.with_capacity(vbytes.len() + 16u64)
     tmp.write_string_field(field_num, value)
@@ -430,6 +497,8 @@ pub fn Opaque.splice_submsg_field(
     let outer_body_off: u64 = 0u64
     let outer_body_len: u64 = 0u64
     let outer_end_off: u64 = 0u64
+    let outer_meta = SchemaMeta.empty()
+    let outer_meta_blocks: u64 = 0u64
 
     while pos < n {
         let tag_off: u64 = pos
@@ -438,7 +507,7 @@ pub fn Opaque.splice_submsg_field(
         if tag.field_num == 0u32 {
             let slen: u64 = read_varint(packet, mut pos)?
             if slen > n - pos { fail Error.Truncated }
-            validate_schema_meta(packet[pos..pos + slen], 1u64, mut budget)?
+            absorb_field0(packet[pos..pos + slen], 1u64, mut budget, mut outer_meta, mut outer_meta_blocks)?
             pos += slen
         } else if tag.field_num == outer_fnum {
             if tag.wire_type != WIRE_SUBMSG { fail Error.WireTypeMismatch }
@@ -455,6 +524,7 @@ pub fn Opaque.splice_submsg_field(
             pos = hop_value(packet, pos, tag.wire_type)?
         }
     }
+    finish_field0(outer_meta, outer_meta_blocks)?
     if outer_count == 0u64 { fail Error.FieldNotFound }
 
     // Fast path: single occurrence of outer_fnum (zero intermediate allocations!).
@@ -463,6 +533,9 @@ pub fn Opaque.splice_submsg_field(
         let ipos: u64 = 0u64
         let ilen: u64 = inner.len()
         let removed: u64 = 0u64
+        let seen_inner_wt: Option<u8> = .None
+        let inner_meta = SchemaMeta.empty()
+        let inner_meta_blocks: u64 = 0u64
         while ipos < ilen {
             let itag_off: u64 = ipos
             let itag: Tag = read_tag(inner, mut ipos)?
@@ -470,16 +543,24 @@ pub fn Opaque.splice_submsg_field(
             let inext: u64 = if itag.field_num == 0u32 {
                 let mlen: u64 = read_varint(inner, mut ipos)?
                 if mlen > ilen - ipos { fail Error.Truncated }
-                validate_schema_meta(inner[ipos..ipos + mlen], 2u64, mut budget)?
+                absorb_field0(inner[ipos..ipos + mlen], 2u64, mut budget, mut inner_meta, mut inner_meta_blocks)?
                 ipos + mlen
             } else {
                 hop_value(inner, ipos, itag.wire_type)?
             }
             if itag.field_num == inner_fnum {
+                if seen_inner_wt is .Some(prev_wt) {
+                    if opaque_canonical_wt(prev_wt) != opaque_canonical_wt(itag.wire_type) {
+                        fail Error.WireTypeMismatch
+                    }
+                } else {
+                    seen_inner_wt = .Some(itag.wire_type)
+                }
                 removed += inext - itag_off
             }
             ipos = inext
         }
+        finish_field0(inner_meta, inner_meta_blocks)?
         let new_inner_len: u64 = (ilen - removed) + inner_replacement.len()
         out.clear()
         out.ensure(n - outer_body_len + new_inner_len + 16u64)
@@ -519,14 +600,56 @@ pub fn Opaque.splice_submsg_field(
         return
     }
 
-    // Multi-segment fallback: merge all outer segments per Spec section 2 and splice
-    // using the shared DecodeBudget and depth = 2 for inner Field #0 validation.
-    let inner_bytes = get_submsg_bytes_with_budget(packet, outer_fnum, mut budget)?
+    // Multi-segment fallback: merge all outer segments without re-charging outer elements.
+    // Validate per-segment framing so fields cannot split across segment boundaries,
+    // then splice `inner_fnum` once (validating inner Field #0 at depth = 2) and emit `out`.
+    let inner_bytes = Vec.new<u8>()
+    let sp_outer: u64 = 0u64
+    while sp_outer < n {
+        let tag: Tag = read_tag(packet, mut sp_outer)?
+        if tag.field_num == outer_fnum {
+            let slen: u64 = read_varint(packet, mut sp_outer)?
+            let seg = packet[sp_outer..sp_outer + slen]
+            let fp: u64 = 0u64
+            let fn_len: u64 = seg.len()
+            while fp < fn_len {
+                let ftag: Tag = read_tag(seg, mut fp)?
+                fp = hop_value(seg, fp, ftag.wire_type)?
+            }
+            budget.charge_alloc(slen)?
+            inner_bytes.push_bytes(seg)
+            sp_outer += slen
+        } else {
+            sp_outer = hop_value(packet, sp_outer, tag.wire_type)?
+        }
+    }
+
     let spliced_inner = Encoder.with_capacity(inner_bytes.len() + inner_replacement.len() + 16u64)
     splice_raw_with_budget(inner_bytes.view_of(), inner_fnum, inner_replacement, mut spliced_inner, 2u64, mut budget)?
-    let outer_repl = Encoder.with_capacity(spliced_inner.len() + 16u64)
-    outer_repl.write_tag(outer_fnum, WIRE_SUBMSG)
-    outer_repl.write_varint(spliced_inner.len())
-    outer_repl.write_raw_bytes(spliced_inner.view_of())
-    splice_raw_with_budget(packet, outer_fnum, outer_repl.view_of(), mut out, 1u64, mut budget)?
+
+    out.clear()
+    let copy_start: u64 = 0u64
+    let emitted: bool = false
+    let ep: u64 = 0u64
+    while ep < n {
+        let tag_off: u64 = ep
+        let tag: Tag = read_tag(packet, mut ep)?
+        let next_ep: u64 = hop_value(packet, ep, tag.wire_type)?
+        if tag.field_num == outer_fnum {
+            if tag_off > copy_start {
+                out.write_raw_bytes(packet[copy_start..tag_off])
+            }
+            if !emitted {
+                out.write_tag(outer_fnum, WIRE_SUBMSG)
+                out.write_varint(spliced_inner.len())
+                out.write_raw_bytes(spliced_inner.view_of())
+                emitted = true
+            }
+            copy_start = next_ep
+        }
+        ep = next_ep
+    }
+    if n > copy_start {
+        out.write_raw_bytes(packet[copy_start..n])
+    }
 }

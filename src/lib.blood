@@ -135,6 +135,18 @@ pub fn DecodeBudget.charge_alloc(mut b: DecodeBudget, bytes: u64) fails { Error 
     b.remaining_alloc_bytes -= bytes
 }
 
+/// Overflow-proof batch allocation charge for `count` items of `item_bytes` each.
+@inline(always)
+pub fn DecodeBudget.charge_alloc_items(mut b: DecodeBudget, count: u64, item_bytes: u64) fails { Error } {
+    if count == 0u64 || item_bytes == 0u64 {
+        return
+    }
+    if count > b.remaining_alloc_bytes / item_bytes {
+        fail Error.AllocLimitExceeded
+    }
+    b.remaining_alloc_bytes -= count * item_bytes
+}
+
 @inline(always)
 pub fn DecodeBudget.check_depth(b: DecodeBudget, depth: u64) fails { Error } {
     if depth > b.max_depth {

@@ -80,14 +80,24 @@ priv fn shapes_compatible(a: ShapeSummary, b: ShapeSummary) -> bool {
         return true
     }
     if wa == WIRE_MAP {
-        if canonical_wt(a.key_wt) != canonical_wt(b.key_wt) { return false }
         if a.any_elem || b.any_elem { return true }
+        if canonical_wt(a.key_wt) != canonical_wt(b.key_wt) { return false }
         if a.elem.len() > 0u64 && b.elem.len() > 0u64 {
             return shapes_compatible(a.elem[0u64], b.elem[0u64])
         }
         return true
     }
     true
+}
+
+priv fn shape_has_wildcard(s: ShapeSummary) -> bool {
+    if s.any_elem { return true }
+    let i: u64 = 0u64
+    while i < s.elem.len() {
+        if shape_has_wildcard(s.elem[i]) { return true }
+        i += 1u64
+    }
+    false
 }
 
 priv fn merge_shape(a: ShapeSummary, b: ShapeSummary) -> ShapeSummary {
@@ -227,6 +237,7 @@ priv fn decode_blind_pass2(
     // Pass 2: Decode fields with shape consistency tracking and O(N) submsg segment accumulation.
     let out = BlindObject.empty()
     let shapes = Map.new<u32, ShapeSummary>()
+    let owners = Map.new<str, u32>()
     let submsg_single = Map.new<u32, (u64, u64)>()
     let submsg_segs = Map.new<u32, Vec<u8>>()
     let submsg_order = Vec.new<u32>()
@@ -282,6 +293,11 @@ priv fn decode_blind_pass2(
 
         budget.charge_alloc(48u64)?
         let fname: str = resolve_field_name(active_schema, fnum)
+        if owners.get_view(fname) is .Some(prev_fnum) {
+            if prev_fnum != fnum { fail Error.InvalidSchemaMeta }
+        } else {
+            owners.insert(fname.clone(), fnum)
+        }
 
         let (val, cur_shape) = if active_schema.submsgs.get_view(fnum) is .Some(boxed) {
             decode_blind_value(data, mut pos, wt, boxed.view(), depth, mut budget)?
@@ -290,8 +306,10 @@ priv fn decode_blind_pass2(
         }
         if shapes.get_view(fnum) is .Some(prev) {
             if !shapes_compatible(prev, cur_shape) { fail Error.WireTypeMismatch }
-            let merged_sh = merge_shape(prev, cur_shape)
-            shapes.insert(fnum, move merged_sh)
+            if shape_has_wildcard(prev) {
+                let merged_sh = merge_shape(prev, cur_shape)
+                shapes.insert(fnum, move merged_sh)
+            }
         } else {
             shapes.insert(fnum, move cur_shape)
         }
@@ -351,6 +369,11 @@ priv fn decode_blind_pass2(
         let fnum: u32 = submsg_order[si]
         budget.charge_alloc(64u64)?
         let fname: str = resolve_field_name(active_schema, fnum)
+        if owners.get_view(fname) is .Some(prev_fnum) {
+            if prev_fnum != fnum { fail Error.InvalidSchemaMeta }
+        } else {
+            owners.insert(fname.clone(), fnum)
+        }
         if submsg_segs.get_view(fnum) is .Some(seg_bytes) {
             let sub_obj = if active_schema.submsgs.get_view(fnum) is .Some(boxed) {
                 decode_blind_inner(seg_bytes.view_of(), boxed.view(), depth + 1u64, mut budget)?
@@ -468,7 +491,7 @@ priv fn decode_blind_value(
             let count: u64 = read_varint(data[0u64..aend], mut pos)?
             budget.charge_elements(count)?
             if count > aend - pos { fail Error.Truncated }
-            budget.charge_alloc(count * 32u64)?
+            budget.charge_alloc_items(count, 32u64)?
             let arr = Vec.with_capacity<BlindValue>(bounded_reserve(count))
             if elem_wt == WIRE_BOOL_FALSE {
                 if pos + count != aend { fail Error.Truncated }
@@ -490,9 +513,11 @@ priv fn decode_blind_value(
                 let (ev, esh) = decode_blind_value(data[0u64..aend], mut pos, elem_wt, child_schema, depth + 1u64, mut budget)?
                 if merged_elem.len() > 0u64 {
                     if !shapes_compatible(merged_elem[0u64], esh) { fail Error.WireTypeMismatch }
-                    let m = merge_shape(merged_elem[0u64], esh)
-                    merged_elem.clear()
-                    merged_elem.push(move m)
+                    if shape_has_wildcard(merged_elem[0u64]) {
+                        let m = merge_shape(merged_elem[0u64], esh)
+                        merged_elem.clear()
+                        merged_elem.push(move m)
+                    }
                 } else {
                     merged_elem.push(move esh)
                 }
@@ -524,7 +549,7 @@ priv fn decode_blind_value(
             let count: u64 = read_varint(data[0u64..mend], mut pos)?
             budget.charge_elements(count)?
             if count > ((mend - pos) >> 1u64) { fail Error.Truncated }
-            budget.charge_alloc(count * 48u64)?
+            budget.charge_alloc_items(count, 48u64)?
             let obj = BlindObject.empty()
             let merged_val: Vec<ShapeSummary> = Vec.new<ShapeSummary>()
             let i: u64 = 0u64
@@ -541,9 +566,11 @@ priv fn decode_blind_value(
                 }
                 if merged_val.len() > 0u64 {
                     if !shapes_compatible(merged_val[0u64], vsh) { fail Error.WireTypeMismatch }
-                    let m = merge_shape(merged_val[0u64], vsh)
-                    merged_val.clear()
-                    merged_val.push(move m)
+                    if shape_has_wildcard(merged_val[0u64]) {
+                        let m = merge_shape(merged_val[0u64], vsh)
+                        merged_val.clear()
+                        merged_val.push(move m)
+                    }
                 } else {
                     merged_val.push(move vsh)
                 }
@@ -651,7 +678,7 @@ pub fn decode_blind_json_with_options(packet: [u8], opts: DecodeOptions) -> str 
     let obj = decode_blind_with_options(packet, opts)?
     let out = std.bytes.Bytes.with_capacity(256u64)
     let has_non_finite: bool = false
-    write_blind_object_json(obj, mut out, mut has_non_finite)
+    write_blind_object_json(obj, mut out, opts.max_alloc_bytes, mut has_non_finite)?
     if has_non_finite {
         fail Error.NonFiniteFloat
     }
@@ -709,39 +736,52 @@ priv const B64_TABLE: [u8; 64] = [
     119u8, 120u8, 121u8, 122u8, 48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 43u8, 47u8,
 ]
 
-priv fn write_json_str(mut out: std.bytes.Bytes, s: str) {
+priv fn check_json_out_budget(out_len: u64, add: u64, max_out: u64) fails { Error } {
+    if add > max_out || out_len > max_out - add {
+        fail Error.AllocLimitExceeded
+    }
+}
+
+priv fn write_json_str(mut out: std.bytes.Bytes, s: str, max_out: u64) fails { Error } {
     let bytes: [u8] = s
+    check_json_out_budget(out.len(), bytes.len() + 2u64, max_out)?
     out.push_byte(34u8)
     let i: u64 = 0u64
     while i < bytes.len() {
         let c: u8 = bytes[i]
         match c {
-            34u8 => out.push_str("\\\""),
-            92u8 => out.push_str("\\\\"),
-            8u8 => out.push_str("\\b"),
-            12u8 => out.push_str("\\f"),
-            10u8 => out.push_str("\\n"),
-            13u8 => out.push_str("\\r"),
-            9u8 => out.push_str("\\t"),
+            34u8 => { check_json_out_budget(out.len(), 2u64, max_out)?; out.push_str("\\\"") },
+            92u8 => { check_json_out_budget(out.len(), 2u64, max_out)?; out.push_str("\\\\") },
+            8u8 => { check_json_out_budget(out.len(), 2u64, max_out)?; out.push_str("\\b") },
+            12u8 => { check_json_out_budget(out.len(), 2u64, max_out)?; out.push_str("\\f") },
+            10u8 => { check_json_out_budget(out.len(), 2u64, max_out)?; out.push_str("\\n") },
+            13u8 => { check_json_out_budget(out.len(), 2u64, max_out)?; out.push_str("\\r") },
+            9u8 => { check_json_out_budget(out.len(), 2u64, max_out)?; out.push_str("\\t") },
             _ => {
                 if c < 32u8 {
+                    check_json_out_budget(out.len(), 6u64, max_out)?
                     out.push_str("\\u00")
                     out.push_byte(HEX_DIGITS[((c >> 4u8) & 15u8).to_u64()])
                     out.push_byte(HEX_DIGITS[(c & 15u8).to_u64()])
                 } else {
+                    check_json_out_budget(out.len(), 1u64, max_out)?
                     out.push_byte(c)
                 }
             },
         }
         i += 1u64
     }
+    check_json_out_budget(out.len(), 1u64, max_out)?
     out.push_byte(34u8)
 }
 
 @overflow(wrap)
-priv fn write_json_base64(mut out: std.bytes.Bytes, data: [u8]) {
-    out.push_byte(34u8)
+priv fn write_json_base64(mut out: std.bytes.Bytes, data: [u8], max_out: u64) fails { Error } {
     let n: u64 = data.len()
+    let b64_groups: u64 = if n == 0u64 { 0u64 } else { ((n - 1u64) / 3u64) + 1u64 }
+    let need: u64 = b64_groups * 4u64 + 2u64
+    check_json_out_budget(out.len(), need, max_out)?
+    out.push_byte(34u8)
     let i: u64 = 0u64
     while i + 3u64 <= n {
         let b0: u32 = data[i].to_u32()
@@ -911,31 +951,54 @@ priv fn write_blind_f64_json(v: f64, mut out: std.bytes.Bytes, mut has_non_finit
     write_canonical_float_str(s, mut out)
 }
 
-priv fn write_blind_value_json(v: BlindValue, mut out: std.bytes.Bytes, mut has_non_finite: bool) {
+priv fn write_blind_value_json(v: BlindValue, mut out: std.bytes.Bytes, max_out: u64, mut has_non_finite: bool) fails { Error } {
     match v {
-        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
-        .Uint(u) => push_u64_dec(mut out, u),
-        .Int(i) => push_i64_dec(mut out, i),
-        .Float32(f) => write_blind_f32_json(f, mut out, mut has_non_finite),
-        .Float64(f) => write_blind_f64_json(f, mut out, mut has_non_finite),
-        .String(s) => write_json_str(mut out, s),
-        .Bytes(b) => write_json_base64(mut out, b.view_of()),
+        .Bool(b) => {
+            let s: str = if b { "true" } else { "false" }
+            let sb: [u8] = s
+            check_json_out_budget(out.len(), sb.len(), max_out)?
+            out.push_str(s)
+        },
+        .Uint(u) => {
+            push_u64_dec(mut out, u)
+            if out.len() > max_out { fail Error.AllocLimitExceeded }
+        },
+        .Int(i) => {
+            push_i64_dec(mut out, i)
+            if out.len() > max_out { fail Error.AllocLimitExceeded }
+        },
+        .Float32(f) => {
+            write_blind_f32_json(f, mut out, mut has_non_finite)
+            if out.len() > max_out { fail Error.AllocLimitExceeded }
+        },
+        .Float64(f) => {
+            write_blind_f64_json(f, mut out, mut has_non_finite)
+            if out.len() > max_out { fail Error.AllocLimitExceeded }
+        },
+        .String(s) => write_json_str(mut out, s, max_out)?,
+        .Bytes(b) => write_json_base64(mut out, b.view_of(), max_out)?,
         .Array(arr) => {
+            check_json_out_budget(out.len(), 2u64, max_out)?
             out.push_byte(91u8)
             let i: u64 = 0u64
             while i < arr.len() {
-                if i > 0u64 { out.push_byte(44u8) }
-                write_blind_value_json(arr[i], mut out, mut has_non_finite)
+                if i > 0u64 {
+                    check_json_out_budget(out.len(), 1u64, max_out)?
+                    out.push_byte(44u8)
+                }
+                write_blind_value_json(arr[i], mut out, max_out, mut has_non_finite)?
                 i += 1u64
             }
+            check_json_out_budget(out.len(), 1u64, max_out)?
             out.push_byte(93u8)
         },
-        .Object(obj) => write_blind_object_json(obj, mut out, mut has_non_finite),
+        .Object(obj) => write_blind_object_json(obj, mut out, max_out, mut has_non_finite)?,
     }
 }
 
-priv fn write_blind_object_json(obj: BlindObject, mut out: std.bytes.Bytes, mut has_non_finite: bool) {
+priv fn write_blind_object_json(obj: BlindObject, mut out: std.bytes.Bytes, max_out: u64, mut has_non_finite: bool) fails { Error } {
     if obj.fields.len() == 0u64 {
+        check_json_out_budget(out.len(), 2u64, max_out)?
         out.push_str("{}")
         return
     }
@@ -946,17 +1009,23 @@ priv fn write_blind_object_json(obj: BlindObject, mut out: std.bytes.Bytes, mut 
         let bb: [u8] = b
         std.bytes.cmp(ab, bb)
     })
+    check_json_out_budget(out.len(), 2u64, max_out)?
     out.push_byte(123u8)
     let i: u64 = 0u64
     while i < keys.len() {
-        if i > 0u64 { out.push_byte(44u8) }
+        if i > 0u64 {
+            check_json_out_budget(out.len(), 1u64, max_out)?
+            out.push_byte(44u8)
+        }
         let k: str = keys[i]
-        write_json_str(mut out, k)
+        write_json_str(mut out, k, max_out)?
+        check_json_out_budget(out.len(), 1u64, max_out)?
         out.push_byte(58u8)
         if obj.fields.get_view(k) is .Some(v) {
-            write_blind_value_json(v, mut out, mut has_non_finite)
+            write_blind_value_json(v, mut out, max_out, mut has_non_finite)?
         }
         i += 1u64
     }
+    check_json_out_budget(out.len(), 1u64, max_out)?
     out.push_byte(125u8)
 }

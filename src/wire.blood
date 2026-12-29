@@ -405,7 +405,7 @@ pub fn decode_schema_meta(data: [u8], depth: u64, mut budget: DecodeBudget) -> S
                 }
             },
             _ => {
-                pos = validate_value(data, pos, tag.wire_type, depth + 1u64, mut budget)?
+                pos = validate_value(data, pos, tag.wire_type, depth, mut budget)?
             },
         }
     }
