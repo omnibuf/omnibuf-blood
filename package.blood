@@ -2,7 +2,7 @@
 /// Pure safe Blood: zero dependencies, zero FFI, zero host capabilities.
 Package {
     name: "omnibuf"
-    version: "0.1.0"
+    version: "0.1.1"
     src: "src"
     caps: []
 }
