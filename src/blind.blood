@@ -491,6 +491,15 @@ priv fn decode_blind_value(
             let count: u64 = read_varint(data[0u64..aend], mut pos)?
             budget.charge_elements(count)?
             if count > aend - pos { fail Error.Truncated }
+            if elem_wt == WIRE_FIXED32 || elem_wt == WIRE_SFIXED32 || elem_wt == WIRE_FLOAT32 {
+                if count > ((aend - pos) >> 2u64) || pos + (count << 2u64) != aend {
+                    fail Error.Truncated
+                }
+            } else if elem_wt == WIRE_FIXED64 || elem_wt == WIRE_SFIXED64 || elem_wt == WIRE_FLOAT64 {
+                if count > ((aend - pos) >> 3u64) || pos + (count << 3u64) != aend {
+                    fail Error.Truncated
+                }
+            }
             budget.charge_alloc_items(count, 32u64)?
             let arr = Vec.with_capacity<BlindValue>(bounded_reserve(count))
             if elem_wt == WIRE_BOOL_FALSE {

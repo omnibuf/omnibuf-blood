@@ -700,3 +700,86 @@ test "security: blind decode rejects explicit Field #0 name colliding with synth
     let err: Option<Error> = try { let _ = decode_blind(enc.view_of())?; .None } catch { e => .Some(e) }
     assert err == .Some(Error.InvalidSchemaMeta)
 }
+
+test "opaque fixed32/fixed64/sfixed32/sfixed64 and decoder typed array helpers" {
+    let enc = Encoder.new()
+    enc.write_fixed32_field(1u32, 0xDEAD_BEEFu32)
+    enc.write_fixed64_field(2u32, 0x0123_4567_89AB_CDEFu64)
+    enc.write_sfixed32_field(3u32, -123_456i32)
+    enc.write_sfixed64_field(4u32, -9_000_000_000_000i64)
+    let u64s: [u64; 3] = [0u64, 42u64, 18_446_744_073_709_551_615u64]
+    enc.write_uint64_array_field(5u32, u64s)?
+    let bools: [bool; 3] = [true, false, true]
+    enc.write_bool_array_field(6u32, bools)?
+    let i32m = enc.begin_array_field(7u32, WIRE_SINT, 2u64)?
+    enc.write_varint(zigzag_encode_i32(-42i32))
+    enc.write_varint(zigzag_encode_i32(2_147_483_647i32))
+    enc.end_container(i32m)
+    let i64m = enc.begin_array_field(8u32, WIRE_SINT, 2u64)?
+    enc.write_varint(zigzag_encode_i64(-9_223_372_036_854_775_808i64))
+    enc.write_varint(zigzag_encode_i64(9_223_372_036_854_775_807i64))
+    enc.end_container(i64m)
+
+    let wire = enc.view_of()
+    let op = Opaque.new()
+    assert op.get_fixed32(wire, 1u32)? == 0xDEAD_BEEFu32
+    assert op.get_fixed64(wire, 2u32)? == 0x0123_4567_89AB_CDEFu64
+    assert op.get_sfixed32(wire, 3u32)? == -123_456i32
+    assert op.get_sfixed64(wire, 4u32)? == -9_000_000_000_000i64
+
+    let dec = Decoder.new(wire, DecodeOptions.standard())?
+    let out_u64 = Vec.new<u64>()
+    let out_bool = Vec.new<bool>()
+    let out_i32 = Vec.new<i32>()
+    let out_i64 = Vec.new<i64>()
+    while dec.next_tag(wire)? is .Some(tag) {
+        match tag.field_num {
+            5u32 => dec.read_u64_array(wire, tag.wire_type, mut out_u64)?,
+            6u32 => dec.read_bool_array(wire, tag.wire_type, mut out_bool)?,
+            7u32 => dec.read_i32_array(wire, tag.wire_type, mut out_i32)?,
+            8u32 => dec.read_i64_array(wire, tag.wire_type, mut out_i64)?,
+            _ => dec.skip_field(wire, tag)?,
+        }
+    }
+    assert out_u64.len() == 3u64 && out_u64[2u64] == 18_446_744_073_709_551_615u64
+    assert out_bool.len() == 3u64 && out_bool[0u64] && !out_bool[1u64] && out_bool[2u64]
+    assert out_i32.len() == 2u64 && out_i32[0u64] == -42i32 && out_i32[1u64] == 2_147_483_647i32
+    assert out_i64.len() == 2u64 && out_i64[0u64] == -9_223_372_036_854_775_808i64
+}
+
+test "security: blind fixed-width array rejects short payload before alloc and get_submsg_bytes does not double-charge Field #0" {
+    // 100-byte payload claiming 100 FIXED64 elements (needs 800B) fails Truncated BEFORE hitting 512B alloc budget
+    let enc = Encoder.new()
+    let am = enc.begin_array_field(1u32, WIRE_FIXED64, 100u64)?
+    let z = std.bytes.Bytes.zeroed(100u64)
+    enc.write_raw_bytes(z.view_range(0u64, 100u64))
+    enc.end_container(am)
+    let tight = DecodeOptions {
+        max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+        max_depth: MAX_NESTING_DEPTH,
+        max_elements: DEFAULT_MAX_ELEMENTS,
+        max_alloc_bytes: 512u64,
+    }
+    let err: Option<Error> = try { let _ = decode_blind_with_options(enc.view_of(), tight)?; .None } catch { e => .Some(e) }
+    assert err == .Some(Error.Truncated)
+
+    // Single-segment get_submsg_bytes with inner Field #0 does not double-charge element budget
+    let sm = Encoder.new()
+    let m = sm.begin_submsg_field(5u32)?
+    let im = SchemaMeta.with_name("Inner")
+    im.add_field(1u32, "a")
+    im.add_field(2u32, "b")
+    im.add_field(3u32, "c")
+    sm.write_schema_meta(im)?
+    sm.write_uint_field(1u32, 1u64)
+    sm.end_container(m)
+    // Exact elements: 1 outer + 2 inner (Field #0 + field 1) + 2 schema fields (type_name + fields map) + 3 map entries = 8
+    let tight_op = Opaque.with_options(DecodeOptions {
+        max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+        max_depth: MAX_NESTING_DEPTH,
+        max_elements: 10u64,
+        max_alloc_bytes: DEFAULT_MAX_ALLOC_BYTES,
+    })
+    let sub_bytes = tight_op.get_submsg_bytes(sm.view_of(), 5u32)?
+    assert sub_bytes.len() > 0u64
+}

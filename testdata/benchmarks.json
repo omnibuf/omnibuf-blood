@@ -13,22 +13,22 @@
       "results": [
         {
           "name": "OmniBuf (Blood)",
-          "nsPerOp": 93,
-          "opsPerSec": 10810810,
+          "nsPerOp": 92,
+          "opsPerSec": 10869565,
           "wireBytes": 358,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "Protobuf (pkg/proto)",
-          "nsPerOp": 109,
-          "opsPerSec": 9157509,
+          "nsPerOp": 110,
+          "opsPerSec": 9107468,
           "wireBytes": 341
         },
         {
           "name": "JSON (std.json)",
-          "nsPerOp": 617,
-          "opsPerSec": 1621008,
+          "nsPerOp": 628,
+          "opsPerSec": 1592356,
           "wireBytes": 803
         }
       ]
@@ -40,20 +40,20 @@
       "results": [
         {
           "name": "OmniBuf (Blood)",
-          "nsPerOp": 77,
-          "opsPerSec": 13037809,
+          "nsPerOp": 76,
+          "opsPerSec": 13106159,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "Protobuf (pkg/proto)",
-          "nsPerOp": 338,
-          "opsPerSec": 2955082
+          "nsPerOp": 340,
+          "opsPerSec": 2938583
         },
         {
           "name": "JSON (std.json)",
-          "nsPerOp": 1102,
-          "opsPerSec": 907358
+          "nsPerOp": 1055,
+          "opsPerSec": 948316
         }
       ]
     },
@@ -64,20 +64,20 @@
       "results": [
         {
           "name": "OmniBuf (Blood)",
-          "nsPerOp": 55,
-          "opsPerSec": 18050541,
+          "nsPerOp": 59,
+          "opsPerSec": 17006802,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "Protobuf (pkg/proto)",
-          "nsPerOp": 339,
-          "opsPerSec": 2954209
+          "nsPerOp": 336,
+          "opsPerSec": 2976190
         },
         {
           "name": "JSON (std.json)",
-          "nsPerOp": 1095,
-          "opsPerSec": 913659
+          "nsPerOp": 1085,
+          "opsPerSec": 921913
         }
       ]
     },
@@ -88,20 +88,20 @@
       "results": [
         {
           "name": "OmniBuf (Blood)",
-          "nsPerOp": 48,
-          "opsPerSec": 20746887,
+          "nsPerOp": 47,
+          "opsPerSec": 21231422,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "Protobuf (pkg/proto)",
-          "nsPerOp": 458,
-          "opsPerSec": 2184837
+          "nsPerOp": 463,
+          "opsPerSec": 2157962
         },
         {
           "name": "JSON (std.json)",
-          "nsPerOp": 1745,
-          "opsPerSec": 573164
+          "nsPerOp": 1736,
+          "opsPerSec": 575937
         }
       ]
     },
@@ -112,22 +112,22 @@
       "results": [
         {
           "name": "OmniBuf (Blood)",
-          "nsPerOp": 885,
-          "opsPerSec": 1129943,
+          "nsPerOp": 803,
+          "opsPerSec": 1245950,
           "wireBytes": 39250,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "Protobuf (pkg/proto)",
-          "nsPerOp": 1172,
-          "opsPerSec": 852951,
+          "nsPerOp": 1235,
+          "opsPerSec": 809585,
           "wireBytes": 39227
         },
         {
           "name": "JSON (std.json)",
-          "nsPerOp": 5084,
-          "opsPerSec": 196691,
+          "nsPerOp": 4996,
+          "opsPerSec": 200172,
           "wireBytes": 39681
         }
       ]
@@ -139,22 +139,22 @@
       "results": [
         {
           "name": "OmniBuf (Blood)",
-          "nsPerOp": 493,
-          "opsPerSec": 2028809,
+          "nsPerOp": 510,
+          "opsPerSec": 1961553,
           "wireBytes": 21893,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "Protobuf (pkg/proto)",
-          "nsPerOp": 2818,
-          "opsPerSec": 354811,
+          "nsPerOp": 2836,
+          "opsPerSec": 352671,
           "wireBytes": 21923
         },
         {
           "name": "JSON (std.json)",
-          "nsPerOp": 8384,
-          "opsPerSec": 119274,
+          "nsPerOp": 8470,
+          "opsPerSec": 118063,
           "wireBytes": 23914
         }
       ]

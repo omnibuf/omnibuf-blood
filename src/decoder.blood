@@ -305,6 +305,75 @@ pub fn Decoder.read_u32_array(mut d: Decoder, data: [u8], wt: u8, mut out: Vec<u
 }
 
 @overflow(wrap)
+pub fn Decoder.read_u64_array(mut d: Decoder, data: [u8], wt: u8, mut out: Vec<u64>) fails { Error } {
+    let hdr: ArrayHeader = d.read_array_header(data, wt, WIRE_UINT)?
+    d.budget.charge_alloc_items(hdr.count, 8u64)?
+    let cap_add: u64 = bounded_reserve(hdr.count)
+    if out.len() + cap_add > out.cap() {
+        out.reserve(cap_add)
+    }
+    let i: u64 = 0u64
+    while i < hdr.count {
+        out.push(read_varint(data[0u64..hdr.end], mut d.pos)?)
+        i += 1u64
+    }
+    if d.pos != hdr.end { fail Error.Truncated }
+}
+
+@overflow(wrap)
+pub fn Decoder.read_i32_array(mut d: Decoder, data: [u8], wt: u8, mut out: Vec<i32>) fails { Error } {
+    let hdr: ArrayHeader = d.read_array_header(data, wt, WIRE_SINT)?
+    d.budget.charge_alloc_items(hdr.count, 4u64)?
+    let cap_add: u64 = bounded_reserve(hdr.count)
+    if out.len() + cap_add > out.cap() {
+        out.reserve(cap_add)
+    }
+    let i: u64 = 0u64
+    while i < hdr.count {
+        let v: i64 = zigzag_decode_i64(read_varint(data[0u64..hdr.end], mut d.pos)?)
+        if v < -2_147_483_648i64 || v > 2_147_483_647i64 { fail Error.IntegerOverflow }
+        out.push(v.to_i32())
+        i += 1u64
+    }
+    if d.pos != hdr.end { fail Error.Truncated }
+}
+
+@overflow(wrap)
+pub fn Decoder.read_i64_array(mut d: Decoder, data: [u8], wt: u8, mut out: Vec<i64>) fails { Error } {
+    let hdr: ArrayHeader = d.read_array_header(data, wt, WIRE_SINT)?
+    d.budget.charge_alloc_items(hdr.count, 8u64)?
+    let cap_add: u64 = bounded_reserve(hdr.count)
+    if out.len() + cap_add > out.cap() {
+        out.reserve(cap_add)
+    }
+    let i: u64 = 0u64
+    while i < hdr.count {
+        out.push(zigzag_decode_i64(read_varint(data[0u64..hdr.end], mut d.pos)?))
+        i += 1u64
+    }
+    if d.pos != hdr.end { fail Error.Truncated }
+}
+
+@overflow(wrap)
+pub fn Decoder.read_bool_array(mut d: Decoder, data: [u8], wt: u8, mut out: Vec<bool>) fails { Error } {
+    let hdr: ArrayHeader = d.read_array_header(data, wt, WIRE_BOOL_FALSE)?
+    if d.pos + hdr.count != hdr.end { fail Error.Truncated }
+    d.budget.charge_alloc_items(hdr.count, 1u64)?
+    let cap_add: u64 = bounded_reserve(hdr.count)
+    if out.len() + cap_add > out.cap() {
+        out.reserve(cap_add)
+    }
+    let i: u64 = 0u64
+    while i < hdr.count {
+        let b: u8 = data[d.pos + i]
+        if b > 1u8 { fail Error.InvalidWireType }
+        out.push(b == 1u8)
+        i += 1u64
+    }
+    d.pos = hdr.end
+}
+
+@overflow(wrap)
 pub fn Decoder.read_string_array(mut d: Decoder, data: [u8], wt: u8, mut out: Vec<str>) fails { Error } {
     let hdr: ArrayHeader = d.read_array_header(data, wt, WIRE_STRING)?
     d.budget.charge_alloc_items(hdr.count, 24u64)?

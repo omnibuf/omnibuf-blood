@@ -16,7 +16,7 @@ Pure safe Blood (`caps: []`, zero dependencies, zero `std.Unsafe`) runtime for t
 - **Bounded `Decoder`:** Shared `DecodeBudget` (`max_message_bytes`, `max_depth`, `max_elements`, `max_alloc_bytes`), SIMD UTF-8 validation (`std.bytes.validate_utf8`), and zero-copy `Span` readers.
 - **Zero-decode `Opaque` views:** O(1) header-hopping field lookups (`get_*`, `get_nested_string_slice`) and surgical single-pass mutation (`splice_raw`, `splice_u64`, `splice_submsg_field`, `delete_field`) without deserializing sibling fields.
 - **Schema-less `Blind` inspection:** Dynamic `decode_blind` and canonical RFC 8785 / ES6 `decode_blind_json` with trailing `Field #0` (`SchemaMeta`) resolution.
-- **513/513 conformance verified:** Passes every Tier 3 (`TIER_ANNOTATED_STRUCT`) and Tier 4 (`TIER_BLIND`) test in the shared OmniBuf conformance suite.
+- **520/520 conformance verified:** Passes every Tier 3 (`TIER_ANNOTATED_STRUCT`) and Tier 4 (`TIER_BLIND`) test in the shared OmniBuf conformance suite.
 
 ## Install
 
@@ -69,7 +69,7 @@ Measured sequentially on an Apple M1 Pro with Blood `0.0.26` (`--opt 3`), compar
 ```bash
 just lint         # blood check + blood lint across library, conformance, and benchmarks
 just test         # release-mode unit and security regression tests
-just conformance  # run shared 513-case OmniBuf conformance suite
+just conformance  # run shared 520-case OmniBuf conformance suite
 just bench        # run PeerUpdate benchmark suite and update testdata/benchmarks.json
 just ci           # lint + test + conformance
 ```
