@@ -5,6 +5,7 @@
 [![OmniBuf Spec: v1](https://img.shields.io/badge/OmniBuf%20Spec-v1-FF4F18)](https://omnibuf.com/spec)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
 [![Website](https://img.shields.io/badge/website-omnibuf.com-111111?style=flat&labelColor=111111&color=D4FF33)](https://omnibuf.com/blood)
+[![BloodPkg](https://bloodpkg.org/badge/omnibuf/omnibuf-blood.svg)](https://bloodpkg.org/pkg/omnibuf/omnibuf-blood/)
 
 Pure safe Blood (`caps: []`, zero dependencies, zero `std.Unsafe`) runtime for the [OmniBuf v1](https://omnibuf.com/spec) binary wire format.
 
