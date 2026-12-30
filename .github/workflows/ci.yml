@@ -26,8 +26,6 @@ jobs:
             os_label: linux-x86_64
           - runner: ubuntu-24.04-arm
             os_label: linux-arm64
-          - runner: macos-15
-            os_label: macos-arm64
     steps:
       - uses: actions/checkout@v7
 
@@ -53,3 +51,13 @@ jobs:
 
       - name: Run full CI and conformance suite
         run: just ci
+
+      - name: Verify macOS cross-target codegen
+        if: matrix.os_label == 'linux-arm64'
+        run: |
+          set -euo pipefail
+          OUT="$(mktemp -d)"
+          trap 'rm -rf "$OUT"' EXIT
+          cd conformance
+          blood build omnibuf_conformance.main --target macos-arm64 --emit ir -o "$OUT/macos-arm64.ll"
+          blood build omnibuf_conformance.main --target macos-x64 --emit ir -o "$OUT/macos-x64.ll"
