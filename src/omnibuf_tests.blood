@@ -783,3 +783,133 @@ test "security: blind fixed-width array rejects short payload before alloc and g
     let sub_bytes = tight_op.get_submsg_bytes(sm.view_of(), 5u32)?
     assert sub_bytes.len() > 0u64
 }
+
+test "wire fused helpers: put_tag1_varint, put_tag2_varint, put_tag1_u32_le, put_tag1_u64_le, and put_bytes_inline (0..48B + 128B)" {
+    let vals: [u64; 9] = [
+        0u64,
+        127u64,
+        128u64,
+        16_383u64,
+        16_384u64,
+        536_870_911u64,
+        536_870_912u64,
+        9_876_543_210u64,
+        18_446_744_073_709_551_615u64,
+    ]
+    let buf = std.bytes.Bytes.zeroed(512u64)
+    let dst = buf.slice_mut(0u64, 512u64)
+    let pos: u64 = 0u64
+    let i: u64 = 0u64
+    while i < vals.len() {
+        pos = put_tag1_varint(mut dst, pos, make_tag1_byte(1u32, WIRE_UINT), vals[i])
+        pos = put_tag2_varint(mut dst, pos, make_tag2_u16(11u32, WIRE_UINT), vals[i])
+        i += 1u64
+    }
+    pos = put_tag1_u32_le(mut dst, pos, make_tag1_byte(5u32, WIRE_FIXED32), 0xCAFE_BABEu32)
+    pos = put_tag1_u64_le(mut dst, pos, make_tag1_byte(6u32, WIRE_FIXED64), 0x0123_4567_89AB_CDEFu64)
+
+    let wire = buf.view_range(0u64, pos)
+    let rpos: u64 = 0u64
+    let j: u64 = 0u64
+    while j < vals.len() {
+        let t1 = read_tag(wire, mut rpos)?
+        assert t1.field_num == 1u32 && t1.wire_type == WIRE_UINT
+        assert read_varint(wire, mut rpos)? == vals[j]
+        let t2 = read_tag(wire, mut rpos)?
+        assert t2.field_num == 11u32 && t2.wire_type == WIRE_UINT
+        assert read_varint(wire, mut rpos)? == vals[j]
+        j += 1u64
+    }
+    let t3 = read_tag(wire, mut rpos)?
+    assert t3.field_num == 5u32 && t3.wire_type == WIRE_FIXED32
+    assert std.bytes.load_u32_le(wire, rpos) == 0xCAFE_BABEu32
+    rpos += 4u64
+    let t4 = read_tag(wire, mut rpos)?
+    assert t4.field_num == 6u32 && t4.wire_type == WIRE_FIXED64
+    assert std.bytes.load_u64_le(wire, rpos) == 0x0123_4567_89AB_CDEFu64
+    rpos += 8u64
+    assert rpos == pos
+
+    // Exhaustive put_bytes_inline / put_len_bytes_inline / put_tag1_bytes_inline for n = 0..=48 and 128
+    let src_buf = std.bytes.Bytes.zeroed(128u64)
+    let src_mut = src_buf.slice_mut(0u64, 128u64)
+    let k: u64 = 0u64
+    while k < 128u64 {
+        src_mut[k] = (33u64 + (k % 90u64)).to_u8()
+        k += 1u64
+    }
+    let src_full = src_buf.view_range(0u64, 128u64)
+    let n: u64 = 0u64
+    while n <= 48u64 {
+        let sub = src_full[0u64..n]
+        let out_b1 = std.bytes.Bytes.zeroed(160u64)
+        let out_m1 = out_b1.slice_mut(0u64, 160u64)
+        let p1: u64 = put_bytes_inline(mut out_m1, 3u64, sub)
+        assert p1 == 3u64 + n
+        let view1 = out_b1.view_range(3u64, p1)
+        let c: u64 = 0u64
+        while c < n {
+            assert view1[c] == sub[c]
+            c += 1u64
+        }
+
+        let out_b2 = std.bytes.Bytes.zeroed(160u64)
+        let out_m2 = out_b2.slice_mut(0u64, 160u64)
+        let p2: u64 = put_tag1_bytes_inline(mut out_m2, 0u64, make_tag1_byte(2u32, WIRE_STRING), sub)
+        let view2 = out_b2.view_range(0u64, p2)
+        let rp: u64 = 0u64
+        let tg = read_tag(view2, mut rp)?
+        assert tg.field_num == 2u32 && tg.wire_type == WIRE_STRING
+        let slen = read_varint(view2, mut rp)?
+        assert slen == n && rp + slen == p2
+        let c2: u64 = 0u64
+        while c2 < n {
+            assert view2[rp + c2] == sub[c2]
+            c2 += 1u64
+        }
+        n += 1u64
+    }
+    let long_b = std.bytes.Bytes.zeroed(160u64)
+    let long_m = long_b.slice_mut(0u64, 160u64)
+    let pl: u64 = put_tag1_bytes_inline(mut long_m, 0u64, make_tag1_byte(2u32, WIRE_BYTES), src_full)
+    let lv = long_b.view_range(0u64, pl)
+    let lrp: u64 = 0u64
+    let ltg = read_tag(lv, mut lrp)?
+    assert ltg.field_num == 2u32 && ltg.wire_type == WIRE_BYTES
+    assert read_varint(lv, mut lrp)? == 128u64 && lrp + 128u64 == pl
+    assert lv[lrp] == src_full[0u64] && lv[lrp + 127u64] == src_full[127u64]
+}
+
+test "encoder fused field writers across 1-byte, 2-byte, and 4/9-byte field numbers" {
+    let enc = Encoder.new()
+    enc.write_uint_field(1u32, 64_512u64)
+    enc.write_uint_field(7u32, 9_876_543_210u64)
+    enc.write_uint_field(8u32, 127u64)
+    enc.write_uint_field(1023u32, 16_384u64)
+    enc.write_uint_field(1024u32, 536_870_912u64)
+    enc.write_fixed32_field(5u32, 0x1122_3344u32)
+    enc.write_fixed32_field(2000u32, 0x5566_7788u32)
+    enc.write_fixed64_field(6u32, 0x1122_3344_5566_7788u64)
+    enc.write_fixed64_field(2001u32, 0x8877_6655_4433_2211u64)
+    enc.write_string_field(2u32, "edge-rtr-fra01.core.backbone.net")
+    enc.write_string_field(1500u32, "tier1")
+    enc.write_bool_field(3u32, true)
+    enc.write_bool_field(3000u32, false)
+
+    let wire = enc.view_of()
+    validate_message(wire, DecodeOptions.standard())?
+    let op = Opaque.new()
+    assert op.get_u64(wire, 1u32)? == 64_512u64
+    assert op.get_u64(wire, 7u32)? == 9_876_543_210u64
+    assert op.get_u64(wire, 8u32)? == 127u64
+    assert op.get_u64(wire, 1023u32)? == 16_384u64
+    assert op.get_u64(wire, 1024u32)? == 536_870_912u64
+    assert op.get_fixed32(wire, 5u32)? == 0x1122_3344u32
+    assert op.get_fixed32(wire, 2000u32)? == 0x5566_7788u32
+    assert op.get_fixed64(wire, 6u32)? == 0x1122_3344_5566_7788u64
+    assert op.get_fixed64(wire, 2001u32)? == 0x8877_6655_4433_2211u64
+    assert op.get_string_slice(wire, 2u32)?.len() == 32u64
+    assert op.get_string_slice(wire, 1500u32)?.len() == 5u64
+    assert op.get_bool(wire, 3u32)?
+    assert !op.get_bool(wire, 3000u32)?
+}

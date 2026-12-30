@@ -216,14 +216,22 @@ pub fn FastPeerEncoder.view_of(e: FastPeerEncoder) -> [u8] {
     e.buf.view_range(0u64, e.len)
 }
 
-@inline(always)
+@cold
+priv fn grow_peer_buf(mut enc: FastPeerEncoder, need: u64) {
+    enc.buf.resize(need, 0u8)
+}
+
+@cold
 @overflow(wrap)
-priv fn put_bytes_fast(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
-    let n: u64 = src.len()
-    if n > 0u64 {
-        let _ = std.slice.copy_bytes(mut dst[pos..pos + n], src)
+priv fn patch_shift(mut dst: [u8], len_pos: u64, reserved: u64, end_pos: u64) -> u64 {
+    let body_start: u64 = len_pos + reserved
+    let body_len: u64 = end_pos - body_start
+    let vlen: u64 = omnibuf.varint_len(body_len)
+    if vlen != reserved {
+        std.slice.copy_within<u8>(mut dst, len_pos + vlen, body_start, body_len)
     }
-    pos + n
+    let _ = omnibuf.put_varint_slice(mut dst, len_pos, body_len)
+    len_pos + vlen + body_len
 }
 
 @inline(always)
@@ -234,77 +242,68 @@ priv fn patch_1b(mut dst: [u8], len_pos: u64, end_pos: u64) -> u64 {
         dst[len_pos] = ((body_len << 1u64) | 1u64).to_u8()
         return end_pos
     }
-    patch_slow(mut dst, len_pos, end_pos, body_len)
-}
-
-@cold
-@overflow(wrap)
-priv fn patch_slow(mut dst: [u8], len_pos: u64, end_pos: u64, body_len: u64) -> u64 {
-    let vlen: u64 = omnibuf.varint_len(body_len)
-    let shift: u64 = vlen - 1u64
-    std.slice.copy_within<u8>(mut dst, len_pos + vlen, len_pos + 1u64, body_len)
-    let _ = omnibuf.put_varint_slice(mut dst, len_pos, body_len)
-    end_pos + shift
+    patch_shift(mut dst, len_pos, 1u64, end_pos)
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn write_loc_flat(loc: Location, mut dst: [u8], pos: u64) -> u64 {
+priv fn patch_2b(mut dst: [u8], len_pos: u64, end_pos: u64) -> u64 {
+    let body_len: u64 = end_pos - (len_pos + 2u64)
+    if body_len >= 128u64 && body_len <= 16_383u64 {
+        std.bytes.store_u16_le_slice(mut dst, len_pos, ((body_len << 2u64) | 2u64).to_u16())
+        return end_pos
+    }
+    patch_shift(mut dst, len_pos, 2u64, end_pos)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn patch_4b(mut dst: [u8], len_pos: u64, end_pos: u64) -> u64 {
+    let body_len: u64 = end_pos - (len_pos + 4u64)
+    if body_len >= 16_384u64 && body_len <= 536_870_911u64 {
+        std.bytes.store_u32_le_slice(mut dst, len_pos, ((body_len << 3u64) | 4u64).to_u32())
+        return end_pos
+    }
+    patch_shift(mut dst, len_pos, 4u64, end_pos)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn write_loc_flat(loc: Location, r: [u8], dc: [u8], c: [u8], lat_b: u32, lon_b: u32, mut dst: [u8], pos: u64) -> u64 {
     let p: u64 = pos
-    let r: [u8] = loc.r#region
     if r.len() > 0u64 {
-        dst[p] = 0x35u8
-        p = omnibuf.put_varint_slice(mut dst, p + 1u64, r.len())
-        p = put_bytes_fast(mut dst, p, r)
+        p = omnibuf.put_tag1_bytes_inline(mut dst, p, 0x35u8, r)
     }
-    let dc: [u8] = loc.datacenter
     if dc.len() > 0u64 {
-        dst[p] = 0x55u8
-        p = omnibuf.put_varint_slice(mut dst, p + 1u64, dc.len())
-        p = put_bytes_fast(mut dst, p, dc)
+        p = omnibuf.put_tag1_bytes_inline(mut dst, p, 0x55u8, dc)
     }
-    let c: [u8] = loc.city
     if c.len() > 0u64 {
-        dst[p] = 0x75u8
-        p = omnibuf.put_varint_slice(mut dst, p + 1u64, c.len())
-        p = put_bytes_fast(mut dst, p, c)
+        p = omnibuf.put_tag1_bytes_inline(mut dst, p, 0x75u8, c)
     }
     if loc.rack != 0u32 {
-        dst[p] = 0x81u8
-        p = omnibuf.put_varint_slice(mut dst, p + 1u64, loc.rack.to_u64())
+        p = omnibuf.put_tag1_varint(mut dst, p, 0x81u8, loc.rack.to_u64())
     }
-    let lat_b: u32 = loc.latitude.to_bits()
     if lat_b != 0u32 {
-        dst[p] = 0xB1u8
-        std.bytes.store_u32_le_slice(mut dst, p + 1u64, lat_b)
-        p += 5u64
+        p = omnibuf.put_tag1_u32_le(mut dst, p, 0xB1u8, lat_b)
     }
-    let lon_b: u32 = loc.longitude.to_bits()
     if lon_b != 0u32 {
-        dst[p] = 0xD1u8
-        std.bytes.store_u32_le_slice(mut dst, p + 1u64, lon_b)
-        p += 5u64
+        p = omnibuf.put_tag1_u32_le(mut dst, p, 0xD1u8, lon_b)
     }
     p
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn write_nb_flat(nb: Neighbor, mut dst: [u8], pos: u64) -> u64 {
+priv fn write_nb_flat(nb: Neighbor, r: [u8], mut dst: [u8], pos: u64) -> u64 {
     let p: u64 = pos
     if nb.peer_asn != 0u32 {
-        dst[p] = 0x21u8
-        p = omnibuf.put_varint_slice(mut dst, p + 1u64, nb.peer_asn.to_u64())
+        p = omnibuf.put_tag1_varint(mut dst, p, 0x21u8, nb.peer_asn.to_u64())
     }
-    let r: [u8] = nb.router
     if r.len() > 0u64 {
-        dst[p] = 0x55u8
-        p = omnibuf.put_varint_slice(mut dst, p + 1u64, r.len())
-        p = put_bytes_fast(mut dst, p, r)
+        p = omnibuf.put_tag1_bytes_inline(mut dst, p, 0x55u8, r)
     }
     if nb.latency_us != 0u32 {
-        dst[p] = 0x61u8
-        p = omnibuf.put_varint_slice(mut dst, p + 1u64, nb.latency_us.to_u64())
+        p = omnibuf.put_tag1_varint(mut dst, p, 0x61u8, nb.latency_us.to_u64())
     }
     if nb.established {
         dst[p] = 0x87u8
@@ -313,29 +312,31 @@ priv fn write_nb_flat(nb: Neighbor, mut dst: [u8], pos: u64) -> u64 {
     p
 }
 
-/// Computes a tight upper bound for PeerUpdate wire size without scanning arrays element-by-element
-/// when small, or exact upper bound for arbitrarily large embedded payloads.
+/// Computes an airtight upper bound for PeerUpdate wire size (including >= 16 bytes of
+/// trailing slack for fused word stores) plus total neighbor router string bytes for
+/// single-pass container placeholder sizing.
 @inline(always)
 @overflow(wrap)
-priv fn peer_upper_bound(p: PeerUpdate) -> u64 {
-    let rid: [u8] = p.router_id
-    let r: [u8] = p.location.r#region
-    let dc: [u8] = p.location.datacenter
-    let c: [u8] = p.location.city
-    let need: u64 = 128u64 + rid.len() + r.len() + dc.len() + c.len() + p.prefixes.len() * 9u64
+priv fn peer_upper_bound(p: PeerUpdate, rid_len: u64, loc_str_len: u64) -> (u64, u64) {
+    let need: u64 = 224u64 + rid_len + loc_str_len + p.prefixes.len() * 9u64
+    let n_tags: u64 = p.tags.len()
     let i: u64 = 0u64
-    while i < p.tags.len() {
+    while i < n_tags {
         let tb: [u8] = p.tags[i]
         need += 10u64 + tb.len()
         i += 1u64
     }
+    let nb_router_sum: u64 = 0u64
+    let n_nb: u64 = p.neighbors.len()
     let j: u64 = 0u64
-    while j < p.neighbors.len() {
+    while j < n_nb {
         let rb: [u8] = p.neighbors[j].router
-        need += 32u64 + rb.len()
+        let rlen: u64 = rb.len()
+        nb_router_sum += rlen
+        need += 40u64 + rlen
         j += 1u64
     }
-    need
+    (need, nb_router_sum)
 }
 
 /// Single-pass flat-slice OmniBuf PeerUpdate encoder (canonical 1/2/4/9 PrefixVarint tags).
@@ -345,133 +346,142 @@ priv fn peer_upper_bound(p: PeerUpdate) -> u64 {
 /// - Field 9 (location, WIRE_SUBMSG=12): ((9<<4)|12)<<2|2 = (156<<2)|2 = 626 = 0x0272u16
 /// - Field 10 (neighbors, WIRE_ARRAY=13): ((10<<4)|13)<<2|2 = (173<<2)|2 = 694 = 0x02B6u16
 /// - Field 11 (sequence, WIRE_UINT=0): ((11<<4)|0)<<2|2 = (176<<2)|2 = 706 = 0x02C2u16
-@inline(always)
-@overflow(wrap)
-priv fn size_loc_exact(loc: Location) -> u64 {
-    let sz: u64 = 0u64
-    let r: [u8] = loc.r#region
-    if r.len() > 0u64 { sz += 1u64 + omnibuf.varint_len(r.len()) + r.len() }
-    let dc: [u8] = loc.datacenter
-    if dc.len() > 0u64 { sz += 1u64 + omnibuf.varint_len(dc.len()) + dc.len() }
-    let c: [u8] = loc.city
-    if c.len() > 0u64 { sz += 1u64 + omnibuf.varint_len(c.len()) + c.len() }
-    if loc.rack != 0u32 { sz += 1u64 + omnibuf.varint_len(loc.rack.to_u64()) }
-    if loc.latitude.to_bits() != 0u32 { sz += 5u64 }
-    if loc.longitude.to_bits() != 0u32 { sz += 5u64 }
-    sz
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn size_nb_exact(nb: Neighbor) -> u64 {
-    let sz: u64 = 0u64
-    if nb.peer_asn != 0u32 { sz += 1u64 + omnibuf.varint_len(nb.peer_asn.to_u64()) }
-    let r: [u8] = nb.router
-    if r.len() > 0u64 { sz += 1u64 + omnibuf.varint_len(r.len()) + r.len() }
-    if nb.latency_us != 0u32 { sz += 1u64 + omnibuf.varint_len(nb.latency_us.to_u64()) }
-    if nb.established { sz += 1u64 }
-    sz
-}
-
 @overflow(wrap)
 pub fn ob_encode_peer_fast(p: PeerUpdate, mut enc: FastPeerEncoder) {
-    let need: u64 = peer_upper_bound(p)
+    let rid: [u8] = p.router_id
+    let loc_r: [u8] = p.location.r#region
+    let loc_dc: [u8] = p.location.datacenter
+    let loc_c: [u8] = p.location.city
+    let loc_str_len: u64 = loc_r.len() + loc_dc.len() + loc_c.len()
+
+    let (need, nb_router_sum) = peer_upper_bound(p, rid.len(), loc_str_len)
     if enc.buf.len() < need {
-        enc.buf.resize(need, 0u8)
+        grow_peer_buf(mut enc, need)
     }
     let dst: [u8] = enc.buf.slice_mut(0u64, enc.buf.len())
     let pos: u64 = 0u64
 
     if p.asn != 0u32 {
-        dst[pos] = 0x21u8
-        pos = omnibuf.put_varint_slice(mut dst, pos + 1u64, p.asn.to_u64())
+        pos = omnibuf.put_tag1_varint(mut dst, pos, 0x21u8, p.asn.to_u64())
     }
-    let rid: [u8] = p.router_id
     if rid.len() > 0u64 {
-        dst[pos] = 0x55u8
-        pos = omnibuf.put_varint_slice(mut dst, pos + 1u64, rid.len())
-        pos = put_bytes_fast(mut dst, pos, rid)
+        pos = omnibuf.put_tag1_bytes_inline(mut dst, pos, 0x55u8, rid)
     }
     if p.active {
         dst[pos] = 0x67u8
         pos += 1u64
     }
     if p.uptime_sec != 0u64 {
-        dst[pos] = 0x81u8
-        pos = omnibuf.put_varint_slice(mut dst, pos + 1u64, p.uptime_sec)
+        pos = omnibuf.put_tag1_varint(mut dst, pos, 0x81u8, p.uptime_sec)
     }
     if p.rssi_dbm != 0i32 {
-        dst[pos] = 0xA3u8
-        pos = omnibuf.put_varint_slice(mut dst, pos + 1u64, omnibuf.zigzag_encode_i32(p.rssi_dbm))
+        pos = omnibuf.put_tag1_varint(mut dst, pos, 0xA3u8, omnibuf.zigzag_encode_i32(p.rssi_dbm))
     }
     let cpu_b: u64 = p.cpu_load.to_bits()
     if cpu_b != 0u64 {
-        dst[pos] = 0xD3u8
-        std.bytes.store_u64_le_slice(mut dst, pos + 1u64, cpu_b)
-        pos += 9u64
+        pos = omnibuf.put_tag1_u64_le(mut dst, pos, 0xD3u8, cpu_b)
     }
     let n_tags: u64 = p.tags.len()
     if n_tags > 0u64 {
-        dst[pos] = 0xFBu8
         let len_pos: u64 = pos + 1u64
-        pos = len_pos + 1u64
-        dst[pos] = omnibuf.WIRE_STRING
-        pos = omnibuf.put_varint_slice(mut dst, pos + 1u64, n_tags)
+        if n_tags <= 127u64 {
+            let hdr: u32 = 0x000000FBu32
+                | (omnibuf.WIRE_STRING.to_u32() << 16u32)
+                | ((((n_tags << 1u64) | 1u64).to_u32()) << 24u32)
+            std.bytes.store_u32_le_slice(mut dst, pos, hdr)
+            pos += 4u64
+        } else {
+            dst[pos] = 0xFBu8
+            dst[pos + 2u64] = omnibuf.WIRE_STRING
+            pos = omnibuf.put_varint_slice(mut dst, pos + 3u64, n_tags)
+        }
         let i: u64 = 0u64
         while i < n_tags {
             let s: [u8] = p.tags[i]
-            pos = omnibuf.put_varint_slice(mut dst, pos, s.len())
-            pos = put_bytes_fast(mut dst, pos, s)
+            pos = omnibuf.put_len_bytes_inline(mut dst, pos, s)
             i += 1u64
         }
         pos = patch_1b(mut dst, len_pos, pos)
     }
     let n_pref: u64 = p.prefixes.len()
     if n_pref > 0u64 {
-        std.bytes.store_u16_le_slice(mut dst, pos, 0x0236u16)
         let len_pos: u64 = pos + 2u64
-        pos = len_pos + 1u64
-        dst[pos] = omnibuf.WIRE_UINT
-        pos = omnibuf.put_varint_slice(mut dst, pos + 1u64, n_pref)
+        if n_pref <= 127u64 {
+            let hdr: u64 = 0x0236u64 | (((n_pref << 1u64) | 1u64) << 32u64)
+            std.bytes.store_u64_le_slice(mut dst, pos, hdr)
+            pos += 5u64
+        } else {
+            std.bytes.store_u16_le_slice(mut dst, pos, 0x0236u16)
+            dst[pos + 3u64] = omnibuf.WIRE_UINT
+            pos = omnibuf.put_varint_slice(mut dst, pos + 4u64, n_pref)
+        }
+        let xs: [u32] = p.prefixes.view_of()
         let i: u64 = 0u64
         while i < n_pref {
-            pos = omnibuf.put_varint_slice(mut dst, pos, p.prefixes[i].to_u64())
+            pos = omnibuf.put_varint_slice(mut dst, pos, xs[i].to_u64())
             i += 1u64
         }
         pos = patch_1b(mut dst, len_pos, pos)
     }
-    // Field 9: Location — write exact varint length upfront so large payloads need zero memmove!
-    let loc_sz: u64 = size_loc_exact(p.location)
-    if loc_sz > 0u64 {
+    // Field 9: Location (single-pass length placeholder + in-place backpatch)
+    let lat_b: u32 = p.location.latitude.to_bits()
+    let lon_b: u32 = p.location.longitude.to_bits()
+    if loc_str_len != 0u64 || p.location.rack != 0u32 || lat_b != 0u32 || lon_b != 0u32 {
         std.bytes.store_u16_le_slice(mut dst, pos, 0x0272u16)
-        pos = omnibuf.put_varint_slice(mut dst, pos + 2u64, loc_sz)
-        pos = write_loc_flat(p.location, mut dst, pos)
+        let len_pos: u64 = pos + 2u64
+        let loc_res: u64 = if loc_str_len <= 96u64 { 1u64 } else if loc_str_len >= 16_384u64 { 4u64 } else { 2u64 }
+        pos = write_loc_flat(p.location, loc_r, loc_dc, loc_c, lat_b, lon_b, mut dst, len_pos + loc_res)
+        if loc_res == 1u64 {
+            dst[len_pos] = (((pos - (len_pos + 1u64)) << 1u64) | 1u64).to_u8()
+        } else if loc_res == 4u64 {
+            pos = patch_4b(mut dst, len_pos, pos)
+        } else {
+            pos = patch_2b(mut dst, len_pos, pos)
+        }
     }
-    // Field 10: Neighbors — write exact varint length upfront so >16 KiB payloads need zero memmove!
+    // Field 10: Neighbors (single-pass length placeholder + in-place backpatch)
     let n_nb: u64 = p.neighbors.len()
     if n_nb > 0u64 {
-        let nb_body: u64 = 1u64 + omnibuf.varint_len(n_nb)
-        let j: u64 = 0u64
-        while j < n_nb {
-            let esz: u64 = size_nb_exact(p.neighbors[j])
-            nb_body += omnibuf.varint_len(esz) + esz
-            j += 1u64
-        }
         std.bytes.store_u16_le_slice(mut dst, pos, 0x02B6u16)
-        pos = omnibuf.put_varint_slice(mut dst, pos + 2u64, nb_body)
-        dst[pos] = omnibuf.WIRE_SUBMSG
-        pos = omnibuf.put_varint_slice(mut dst, pos + 1u64, n_nb)
+        let len_pos: u64 = pos + 2u64
+        let nb_est: u64 = 2u64 + n_nb * 10u64 + nb_router_sum
+        let reserved: u64 = if nb_est >= 16_000u64 { 4u64 } else if nb_est >= 128u64 { 2u64 } else { 1u64 }
+        pos = len_pos + reserved
+        if n_nb <= 127u64 {
+            let ahdr: u16 = omnibuf.WIRE_SUBMSG.to_u16() | ((((n_nb << 1u64) | 1u64) << 8u64).to_u16())
+            std.bytes.store_u16_le_slice(mut dst, pos, ahdr)
+            pos += 2u64
+        } else {
+            dst[pos] = omnibuf.WIRE_SUBMSG
+            pos = omnibuf.put_varint_slice(mut dst, pos + 1u64, n_nb)
+        }
         let i: u64 = 0u64
         while i < n_nb {
-            let esz: u64 = size_nb_exact(p.neighbors[i])
-            pos = omnibuf.put_varint_slice(mut dst, pos, esz)
-            pos = write_nb_flat(p.neighbors[i], mut dst, pos)
+            let nb = p.neighbors[i]
+            let r: [u8] = nb.router
+            let rlen: u64 = r.len()
+            let nb_len_pos: u64 = pos
+            let nb_res: u64 = if rlen <= 104u64 { 1u64 } else if rlen >= 16_384u64 { 4u64 } else { 2u64 }
+            pos = write_nb_flat(nb, r, mut dst, nb_len_pos + nb_res)
+            if nb_res == 1u64 {
+                dst[nb_len_pos] = (((pos - (nb_len_pos + 1u64)) << 1u64) | 1u64).to_u8()
+            } else if nb_res == 4u64 {
+                pos = patch_4b(mut dst, nb_len_pos, pos)
+            } else {
+                pos = patch_2b(mut dst, nb_len_pos, pos)
+            }
             i += 1u64
+        }
+        if reserved == 2u64 {
+            pos = patch_2b(mut dst, len_pos, pos)
+        } else if reserved == 1u64 {
+            pos = patch_1b(mut dst, len_pos, pos)
+        } else {
+            pos = patch_4b(mut dst, len_pos, pos)
         }
     }
     if p.sequence != 0u64 {
-        std.bytes.store_u16_le_slice(mut dst, pos, 0x02C2u16)
-        pos = omnibuf.put_varint_slice(mut dst, pos + 2u64, p.sequence)
+        pos = omnibuf.put_tag2_varint(mut dst, pos, 0x02C2u16, p.sequence)
     }
     enc.len = pos
 }
@@ -1019,4 +1029,73 @@ pub fn main() fails { std.sys.IoError, std.Malformed, omnibuf.Error, proto.Error
         json_out.push_str("  ]\n}\n")
         std.sys.Fs.write(out_path, json_out.into_vec())?
     }
+}
+
+test "ob_encode_peer_fast parity and container backpatch edge cases" {
+    let sample = sample_peer()
+    let enc = FastPeerEncoder.with_capacity(1024u64)
+    ob_encode_peer_fast(sample, mut enc)
+    let wire = enc.view_of()
+    assert wire.len() == 358u64
+    omnibuf.validate_message(wire, omnibuf.DecodeOptions.standard())?
+
+    // Decode via zero-copy borrowed decoder and verify every field
+    let bv = PeerUpdateBorrowed {}
+    ob_decode_peer_borrowed(wire, mut bv)?
+    assert bv.asn == sample.asn
+    assert bv.router_id.len == 32u32
+    assert bv.active == sample.active
+    assert bv.uptime_sec == sample.uptime_sec
+    assert bv.rssi_dbm == sample.rssi_dbm
+    assert bv.cpu_load == sample.cpu_load
+    assert bv.tag_spans.len() == 4u64
+    assert bv.prefixes.len() == 6u64
+    assert bv.prefixes[2u64] == 3_232_235_520u32
+    assert bv.prefixes[3u64] == 2_886_729_728u32
+    assert bv.loc_rack == sample.location.rack
+    assert bv.loc_city.len == 9u32
+    assert bv.nb_asns.len() == 4u64
+    assert bv.nb_asns[0u64] == 3356u32
+    assert bv.nb_asns[3u64] == 2914u32
+    assert bv.nb_established[2u64] && !bv.nb_established[3u64]
+    assert bv.sequence == sample.sequence
+
+    // Empty PeerUpdate encodes to 0 bytes
+    let empty = PeerUpdate {}
+    ob_encode_peer_fast(empty, mut enc)
+    assert enc.view_of().len() == 0u64
+
+    // Container left-shift & right-shift edge cases (Location 100B, Neighbor 110B, and >16 KiB shifted)
+    let edge = sample_peer()
+    edge.location.r#region = ""
+    edge.location.city = ""
+    edge.location.datacenter = repeat_byte_str(100u8, 100u64)?
+    edge.location.rack = 0u32
+    edge.location.latitude = 0.0f32
+    edge.location.longitude = 0.0f32
+    // loc_str_len = 100 (> 96 => reserves 2B), actual body = 2 + 100 = 102 (<= 127 => shifts left to 1B!)
+    edge.neighbors.clear()
+    let k: u64 = 0u64
+    while k < 14u64 {
+        // 14 minimal neighbors => nb_est = 2 + 140 = 142 (>= 128 => reserves 2B), actual body = 2 + 14*3 = 44 (<= 127 => shifts left!)
+        edge.neighbors.push(Neighbor { peer_asn: 1u32, router: "", latency_us: 0u32, established: false })
+        k += 1u64
+    }
+    ob_encode_peer_fast(edge, mut enc)
+    omnibuf.validate_message(enc.view_of(), omnibuf.DecodeOptions.standard())?
+    ob_decode_peer_borrowed(enc.view_of(), mut bv)?
+    assert bv.loc_datacenter.len == 100u32
+    assert bv.nb_asns.len() == 14u64
+
+    // Large embedded payload (> 16 KiB location + > 16 KiB neighbor router)
+    let shifted = sample_peer()
+    shifted.location.datacenter = repeat_byte_str(100u8, 20_480u64)?
+    let shifted_nbs = shifted.neighbors.view_of_mut()
+    shifted_nbs[0u64].router = repeat_byte_str(110u8, 18_432u64)?
+    let big_enc = FastPeerEncoder.with_capacity(64u64)
+    ob_encode_peer_fast(shifted, mut big_enc)
+    omnibuf.validate_message(big_enc.view_of(), omnibuf.DecodeOptions.standard())?
+    ob_decode_peer_borrowed(big_enc.view_of(), mut bv)?
+    assert bv.loc_datacenter.len == 20_480u32
+    assert bv.nb_routers[0u64].len == 18_432u32
 }
