@@ -484,7 +484,8 @@ test "security: Opaque duplicate wire-type mismatch, duplicate bad UTF-8, depth=
 }
 
 test "security: recursive cross-block Field #0 name collisions and array_elem_child depth" {
-    // Two Field #0 blocks whose nested submsgs[1] introduce a name collision
+    // Spec §8.2: duplicate names in Field #0 are only a parse error in blind decode when
+    // both colliding fields are present; absent fields and wire-level validation succeed.
     let enc = Encoder.new()
     let c1 = SchemaMeta.with_name("Sub")
     c1.add_field(1u32, "dup")
@@ -498,10 +499,17 @@ test "security: recursive cross-block Field #0 name collisions and array_elem_ch
     r2.add_submsg(1u32, move c2)
     enc.write_schema_meta(r2)?
 
+    let empty_blind = decode_blind_json(enc.view_of())?
+    assert empty_blind == "{}"
+    validate_message(enc.view_of(), DecodeOptions.standard())?
+
+    // When both colliding fields are present inside submessage #1, blind decode MUST reject.
+    let sub = enc.begin_submsg_field(1u32)?
+    enc.write_uint_field(1u32, 10u64)
+    enc.write_uint_field(2u32, 20u64)
+    enc.end_container(sub)
     let blind_col: Option<Error> = try { let _ = decode_blind(enc.view_of())?; .None } catch { e => .Some(e) }
     assert blind_col == .Some(Error.InvalidSchemaMeta)
-    let val_col: Option<Error> = try { validate_message(enc.view_of(), DecodeOptions.standard())?; .None } catch { e => .Some(e) }
-    assert val_col == .Some(Error.InvalidSchemaMeta)
 
     // Decoder.array_elem_child increments depth by +2 (matching WIRE_ARRAY + WIRE_SUBMSG)
     let empty: [u8; 0] = []
@@ -586,10 +594,11 @@ test "security: DecodeBudget.charge_alloc_items rejects u64 multiplication overf
     assert b.remaining_alloc_bytes == DEFAULT_MAX_ALLOC_BYTES
 }
 
-test "security: Opaque cross-block Field #0 collisions, splice_raw type conflict, and non-triple-charged multi-segment splice" {
+test "security: Opaque Field #0 validation, splice_raw type conflict, and non-triple-charged multi-segment splice" {
     let op = Opaque.new()
 
-    // Two top-level Field #0 blocks colliding on field name "dup"
+    // Spec §8.2: Opaque wire-level operations validate Field #0 structure without rejecting
+    // duplicate presentation names, while blind decode rejects when both colliding fields are present.
     let col = Encoder.new()
     let m1 = SchemaMeta.with_name("M")
     m1.add_field(1u32, "dup")
@@ -599,15 +608,17 @@ test "security: Opaque cross-block Field #0 collisions, splice_raw type conflict
     col.write_schema_meta(m2)?
     col.write_string_field(1u32, "hello")
 
-    let e1: Option<Error> = try { let _ = op.find_field(col.view_of(), 1u32)?; .None } catch { e => .Some(e) }
-    assert e1 == .Some(Error.InvalidSchemaMeta)
-    let e2: Option<Error> = try { let _ = op.get_string_slice(col.view_of(), 1u32)?; .None } catch { e => .Some(e) }
-    assert e2 == .Some(Error.InvalidSchemaMeta)
+    let found_f1 = op.find_field(col.view_of(), 1u32)?
+    assert found_f1 is .Some(_)
+    let s_f1 = op.get_string_slice(col.view_of(), 1u32)?
+    assert std.bytes.eq(s_f1, "hello")
     let out = Encoder.new()
-    let e3: Option<Error> = try { op.splice_string(col.view_of(), 1u32, "world", mut out)?; .None } catch { e => .Some(e) }
-    assert e3 == .Some(Error.InvalidSchemaMeta)
+    op.splice_string(col.view_of(), 1u32, "world", mut out)?
+    let s_f1_after = op.get_string_slice(out.view_of(), 1u32)?
+    assert std.bytes.eq(s_f1_after, "world")
 
-    // Cross-segment inner Field #0 collision in get_submsg_bytes
+    // Cross-segment inner Field #0 with both colliding fields present fails blind decode,
+    // while Opaque get_submsg_bytes succeeds on valid wire structure.
     let seg_col = Encoder.new()
     let s1 = seg_col.begin_submsg_field(5u32)?
     let im1 = SchemaMeta.with_name("Inner")
@@ -621,7 +632,8 @@ test "security: Opaque cross-block Field #0 collisions, splice_raw type conflict
     seg_col.write_schema_meta(im2)?
     seg_col.write_string_field(2u32, "b")
     seg_col.end_container(s2)
-    let e4: Option<Error> = try { let _ = op.get_submsg_bytes(seg_col.view_of(), 5u32)?; .None } catch { e => .Some(e) }
+    let _ = op.get_submsg_bytes(seg_col.view_of(), 5u32)?
+    let e4: Option<Error> = try { let _ = decode_blind(seg_col.view_of())?; .None } catch { e => .Some(e) }
     assert e4 == .Some(Error.InvalidSchemaMeta)
 
     // splice_raw rejects conflicting wire types across duplicate occurrences of target field

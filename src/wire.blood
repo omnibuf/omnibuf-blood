@@ -511,13 +511,15 @@ priv fn merge_schema_meta_from_view(mut dst: SchemaMeta, src: SchemaMeta) {
 }
 
 /// Validates a Field #0 SchemaMeta payload recursively within `depth` and `budget`.
+/// Per Spec §8.2, wire-level validation checks structure, types, field number bounds,
+/// UTF-8, and depth; presentation name collisions are checked only on present fields
+/// during blind decoding.
 pub fn validate_schema_meta(data: [u8], depth: u64, mut budget: DecodeBudget) fails { Error } {
-    let meta = decode_schema_meta(data, depth, mut budget)?
-    check_schema_meta_collisions(meta)?
+    let _ = decode_schema_meta(data, depth, mut budget)?
 }
 
 /// Decodes Field #0 SchemaMeta into an owned `SchemaMeta`, validating all fields,
-/// depth (`depth + 2` per children map + submsg), UTF-8, and recursive name collisions.
+/// depth (`depth + 2` per children map + submsg), and UTF-8.
 @overflow(wrap)
 pub fn decode_schema_meta(data: [u8], depth: u64, mut budget: DecodeBudget) -> SchemaMeta fails { Error } {
     budget.check_depth(depth)?
@@ -621,7 +623,6 @@ pub fn decode_schema_meta(data: [u8], depth: u64, mut budget: DecodeBudget) -> S
             },
         }
     }
-    check_schema_meta_collisions(out)?
     out
 }
 
@@ -763,31 +764,16 @@ pub fn validate_message_inner(data: [u8], depth: u64, mut budget: DecodeBudget) 
     budget.check_depth(depth)?
     let pos: u64 = 0u64
     let n: u64 = data.len()
-    let merged_meta: Option<SchemaMeta> = .None
-    let meta_blocks: u64 = 0u64
     while pos < n {
         let tag: Tag = read_tag(data, mut pos)?
         budget.charge_elements(1u64)?
         if tag.field_num == 0u32 {
             let slen: u64 = read_varint(data, mut pos)?
             if slen > n - pos { fail Error.Truncated }
-            let block = decode_schema_meta(data[pos..pos + slen], depth + 1u64, mut budget)?
-            meta_blocks += 1u64
-            if merged_meta is .Some(existing) {
-                let acc = existing
-                merge_schema_meta_in_place(mut acc, move block)
-                merged_meta = .Some(move acc)
-            } else {
-                merged_meta = .Some(move block)
-            }
+            validate_schema_meta(data[pos..pos + slen], depth + 1u64, mut budget)?
             pos += slen
         } else {
             pos = validate_value(data, pos, tag.wire_type, depth, mut budget)?
-        }
-    }
-    if meta_blocks > 1u64 {
-        if merged_meta is .Some(acc) {
-            check_schema_meta_collisions(acc)?
         }
     }
 }

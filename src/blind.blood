@@ -219,7 +219,6 @@ priv fn decode_blind_inner(
         }
     }
     if owned_schema is .Some(merged_sc) {
-        check_schema_meta_collisions(merged_sc)?
         return decode_blind_pass2(data, merged_sc, depth, mut budget)?
     }
     decode_blind_pass2(data, inherited, depth, mut budget)?
