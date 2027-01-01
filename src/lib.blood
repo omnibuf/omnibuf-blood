@@ -50,6 +50,7 @@ pub enum Error {
     InvalidSchemaMeta
     NonFiniteFloat
     FieldNotFound
+    UnknownExtension
 }
 
 pub fn Error.name(e: Error) -> str {
@@ -69,6 +70,7 @@ pub fn Error.name(e: Error) -> str {
         .InvalidSchemaMeta => "InvalidSchemaMeta",
         .NonFiniteFloat => "NonFiniteFloat",
         .FieldNotFound => "FieldNotFound",
+        .UnknownExtension => "UnknownExtension",
     }
 }
 

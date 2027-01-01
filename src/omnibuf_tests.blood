@@ -913,3 +913,48 @@ test "encoder fused field writers across 1-byte, 2-byte, and 4/9-byte field numb
     assert op.get_bool(wire, 3u32)?
     assert !op.get_bool(wire, 3000u32)?
 }
+
+test "blind decode rejects unknown WireExtended while schema validator skips it" {
+    // Crucible ddmin-minimized 41-byte packet with unknown WireExtended (tag 0x7e 0x32, subtype 0x6c)
+    let pkt: [u8; 41] = [
+        0xa6u8, 0x03u8, 0x48u8, 0xafu8, 0xbcu8, 0x9au8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x76u8, 0x02u8, 0x1du8, 0x0au8, 0x03u8, 0x17u8, 0xf0u8, 0x9fu8, 0x9au8, 0x80u8,
+        0x5fu8, 0x61u8, 0x73u8, 0x74u8, 0x72u8, 0x61u8, 0x6cu8, 0x62u8, 0x03u8, 0xc0u8,
+        0xe1u8, 0x64u8, 0x4bu8, 0x7eu8, 0x32u8, 0x0bu8, 0x6cu8, 0xdeu8, 0xadu8, 0xbeu8,
+        0xefu8,
+    ]
+    let blind_err: Option<Error> = try { let _ = decode_blind(pkt)?; .None } catch { e => .Some(e) }
+    assert blind_err == .Some(Error.UnknownExtension)
+    let json_err: Option<Error> = try { let _ = decode_blind_json(pkt)?; .None } catch { e => .Some(e) }
+    assert json_err == .Some(Error.UnknownExtension)
+    // Typed/schema-level validation skips unknown WireExtended cleanly
+    validate_message(pkt, DecodeOptions.standard())?
+
+    // Empty (count=0) WireArray(WireExtended) and WireMap(WireString, WireExtended) still decode cleanly
+    let empty_ext = Encoder.new()
+    let am0 = empty_ext.begin_array_field(1u32, WIRE_EXTENDED, 0u64)?
+    empty_ext.end_container(am0)
+    let mm0 = empty_ext.begin_map_field(2u32, WIRE_STRING, WIRE_EXTENDED, 0u64)?
+    empty_ext.end_container(mm0)
+    assert decode_blind_json(empty_ext.view_of())? == "{\"field_1\":[],\"field_2\":{}}"
+
+    // Non-empty WireArray(WireExtended) and WireMap(WireString, WireExtended) are rejected in blind decode
+    let arr_ext = Encoder.new()
+    let am1 = arr_ext.begin_array_field(1u32, WIRE_EXTENDED, 1u64)?
+    arr_ext.write_varint(2u64)
+    arr_ext.write_byte(0x6cu8)
+    arr_ext.write_byte(0xAAu8)
+    arr_ext.end_container(am1)
+    let arr_err: Option<Error> = try { let _ = decode_blind(arr_ext.view_of())?; .None } catch { e => .Some(e) }
+    assert arr_err == .Some(Error.UnknownExtension)
+
+    let map_ext = Encoder.new()
+    let mm1 = map_ext.begin_map_field(1u32, WIRE_STRING, WIRE_EXTENDED, 1u64)?
+    map_ext.write_string_payload("k")
+    map_ext.write_varint(2u64)
+    map_ext.write_byte(0x6cu8)
+    map_ext.write_byte(0xAAu8)
+    map_ext.end_container(mm1)
+    let map_err: Option<Error> = try { let _ = decode_blind(map_ext.view_of())?; .None } catch { e => .Some(e) }
+    assert map_err == .Some(Error.UnknownExtension)
+}

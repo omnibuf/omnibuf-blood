@@ -597,18 +597,7 @@ priv fn decode_blind_value(
             }
             (.Object(move obj), ShapeSummary { wt: WIRE_MAP, key_wt, any_elem: false, elem: move merged_val })
         },
-        15u8 => {
-            let elen: u64 = read_varint(data, mut pos)?
-            if elen < 1u64 || elen > n - pos { fail Error.Truncated }
-            let eend: u64 = pos + elen
-            pos += 1u64
-            let payload_len: u64 = eend - pos
-            budget.charge_alloc(payload_len)?
-            let out = Vec.with_capacity<u8>(bounded_reserve(payload_len))
-            if payload_len > 0u64 { out.push_bytes(data[pos..eend]) }
-            pos = eend
-            (.Bytes(move out), ShapeSummary.leaf(WIRE_EXTENDED))
-        },
+        15u8 => fail Error.UnknownExtension,
         _ => fail Error.InvalidWireType,
     }
 }
