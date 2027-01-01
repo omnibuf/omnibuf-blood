@@ -810,13 +810,28 @@ priv fn write_json_base64(mut out: std.bytes.Bytes, data: [u8], max_out: u64) fa
     out.push_byte(34u8)
 }
 
-/// Re-formats a shortest float string into ES6/RFC 8785 canonical form
-/// (decimal notation for exponents in `-6..=20`, scientific otherwise).
+/// Re-formats a shortest float string into ES6/RFC 8785 canonical form:
+/// fixed decimal notation without trailing `.0` for decimal exponents in `-6..=20`
+/// (`[1e-6, 1e21)`), and normalized scientific notation (`e+N` / `e-N`) otherwise.
+@overflow(wrap)
 priv fn write_canonical_float_str(raw: str, mut out: std.bytes.Bytes) {
     let bytes: [u8] = raw
     let n: u64 = bytes.len()
+    if n == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    let start: u64 = 0u64
+    let is_neg: bool = false
+    if bytes[0u64] == 45u8 {
+        is_neg = true
+        start = 1u64
+    } else if bytes[0u64] == 43u8 {
+        start = 1u64
+    }
+
     let e_idx: u64 = n
-    let i: u64 = 0u64
+    let i: u64 = start
     while i < n {
         if bytes[i] == 101u8 || bytes[i] == 69u8 {
             e_idx = i
@@ -824,52 +839,71 @@ priv fn write_canonical_float_str(raw: str, mut out: std.bytes.Bytes) {
         }
         i += 1u64
     }
-    if e_idx == n {
-        out.push_bytes(bytes)
-        return
-    }
-    let start: u64 = 0u64
-    let is_neg: bool = false
-    if n > 0u64 && bytes[0u64] == 45u8 {
-        is_neg = true
-        start = 1u64
-    }
-    // Parse exponent after 'e'/'E'
-    let exp_pos: u64 = e_idx + 1u64
-    let exp_neg: bool = false
-    if exp_pos < n && bytes[exp_pos] == 45u8 {
-        exp_neg = true
-        exp_pos += 1u64
-    } else if exp_pos < n && bytes[exp_pos] == 43u8 {
-        exp_pos += 1u64
-    }
-    let exp_mag: i64 = 0i64
-    while exp_pos < n {
-        exp_mag = exp_mag * 10i64 + (bytes[exp_pos] - 48u8).to_i64()
-        exp_pos += 1u64
-    }
-    let raw_exp: i64 = if exp_neg { -exp_mag } else { exp_mag }
 
-    let digits: [u8; 32] = [0u8; 32]
+    // Parse optional exponent after 'e'/'E' (0 when already in decimal form).
+    let raw_exp: i64 = 0i64
+    if e_idx < n {
+        let exp_pos: u64 = e_idx + 1u64
+        let exp_neg: bool = false
+        if exp_pos < n && bytes[exp_pos] == 45u8 {
+            exp_neg = true
+            exp_pos += 1u64
+        } else if exp_pos < n && bytes[exp_pos] == 43u8 {
+            exp_pos += 1u64
+        }
+        let exp_mag: i64 = 0i64
+        while exp_pos < n {
+            exp_mag = exp_mag * 10i64 + (bytes[exp_pos] - 48u8).to_i64()
+            exp_pos += 1u64
+        }
+        raw_exp = if exp_neg { -exp_mag } else { exp_mag }
+    }
+
+    // Extract significant digits (skipping leading zeros so tiny fixed-point inputs
+    // never overflow the digit buffer) and record decimal point + first nonzero index.
+    let digits: [u8; 64] = [0u8; 64]
     let dlen: u64 = 0u64
-    let dot_pos: u64 = e_idx - start
+    let total_digits: u64 = 0u64
+    let dot_pos: u64 = 0u64
+    let seen_dot: bool = false
+    let first_nonzero: u64 = 0u64
+    let seen_nonzero: bool = false
+
     let m: u64 = start
     while m < e_idx {
         let ch: u8 = bytes[m]
         if ch == 46u8 {
-            dot_pos = m - start
-        } else if dlen < 32u64 {
-            digits[dlen] = ch
-            dlen += 1u64
+            dot_pos = total_digits
+            seen_dot = true
+        } else if ch >= 48u8 && ch <= 57u8 {
+            if !seen_nonzero {
+                if ch != 48u8 {
+                    seen_nonzero = true
+                    first_nonzero = total_digits
+                    digits[0u64] = ch
+                    dlen = 1u64
+                }
+            } else if dlen < 64u64 {
+                digits[dlen] = ch
+                dlen += 1u64
+            }
+            total_digits += 1u64
         }
         m += 1u64
     }
-    let lead: u64 = 0u64
-    while lead < dlen && digits[lead] == 48u8 { lead += 1u64 }
-    let sci_exp: i64 = raw_exp + dot_pos.to_i64() - lead.to_i64() - 1i64
-    let end: u64 = dlen
-    while end > lead + 1u64 && digits[end - 1u64] == 48u8 { end -= 1u64 }
-    let sig_len: u64 = end - lead
+    if !seen_dot {
+        dot_pos = total_digits
+    }
+    if !seen_nonzero {
+        if is_neg { out.push_str("-0") } else { out.push_byte(48u8) }
+        return
+    }
+
+    let sci_exp: i64 = raw_exp + dot_pos.to_i64() - first_nonzero.to_i64() - 1i64
+    let sig_len: u64 = dlen
+    while sig_len > 1u64 && digits[sig_len - 1u64] == 48u8 {
+        sig_len -= 1u64
+    }
 
     if is_neg { out.push_byte(45u8) }
     if sci_exp >= -6i64 && sci_exp <= 20i64 {
@@ -880,26 +914,26 @@ priv fn write_canonical_float_str(raw: str, mut out: std.bytes.Bytes) {
             let z: u64 = 0u64
             while z < zeros { out.push_byte(48u8); z += 1u64 }
             let k: u64 = 0u64
-            while k < sig_len { out.push_byte(digits[lead + k]); k += 1u64 }
+            while k < sig_len { out.push_byte(digits[k]); k += 1u64 }
         } else if point_pos.to_u64() >= sig_len {
             let k: u64 = 0u64
-            while k < sig_len { out.push_byte(digits[lead + k]); k += 1u64 }
+            while k < sig_len { out.push_byte(digits[k]); k += 1u64 }
             let zeros: u64 = point_pos.to_u64() - sig_len
             let z: u64 = 0u64
             while z < zeros { out.push_byte(48u8); z += 1u64 }
         } else {
             let pp: u64 = point_pos.to_u64()
             let k: u64 = 0u64
-            while k < pp { out.push_byte(digits[lead + k]); k += 1u64 }
+            while k < pp { out.push_byte(digits[k]); k += 1u64 }
             out.push_byte(46u8)
-            while k < sig_len { out.push_byte(digits[lead + k]); k += 1u64 }
+            while k < sig_len { out.push_byte(digits[k]); k += 1u64 }
         }
     } else {
-        out.push_byte(digits[lead])
+        out.push_byte(digits[0u64])
         if sig_len > 1u64 {
             out.push_byte(46u8)
             let k: u64 = 1u64
-            while k < sig_len { out.push_byte(digits[lead + k]); k += 1u64 }
+            while k < sig_len { out.push_byte(digits[k]); k += 1u64 }
         }
         if sci_exp >= 0i64 {
             out.push_str("e+")

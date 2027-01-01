@@ -150,11 +150,9 @@ pub fn Opaque.get_u64(o: Opaque, data: [u8], field_num: u32) -> u64 fails { Erro
     }
 }
 
-/// Reads a `uint32` field (`WIRE_UINT`) with range validation.
+/// Reads a `uint32` field (`WIRE_UINT`), truncating to the low 32 bits.
 pub fn Opaque.get_u32(o: Opaque, data: [u8], field_num: u32) -> u32 fails { Error } {
-    let v: u64 = o.get_u64(data, field_num)?
-    if v > 4_294_967_295u64 { fail Error.IntegerOverflow }
-    v.to_u32()
+    o.get_u64(data, field_num)?.to_u32()
 }
 
 /// Reads a ZigZag `sint64` field (`WIRE_SINT`).
@@ -169,11 +167,9 @@ pub fn Opaque.get_i64(o: Opaque, data: [u8], field_num: u32) -> i64 fails { Erro
     }
 }
 
-/// Reads a ZigZag `sint32` field (`WIRE_SINT`) with range validation.
+/// Reads a ZigZag `sint32` field (`WIRE_SINT`), truncating the 64-bit ZigZag value to the low 32 bits.
 pub fn Opaque.get_i32(o: Opaque, data: [u8], field_num: u32) -> i32 fails { Error } {
-    let v: i64 = o.get_i64(data, field_num)?
-    if v < -2_147_483_648i64 || v > 2_147_483_647i64 { fail Error.IntegerOverflow }
-    v.to_i32()
+    o.get_i64(data, field_num)?.to_i32()
 }
 
 /// Reads a boolean field (`WIRE_BOOL_FALSE` / `WIRE_BOOL_TRUE`).

@@ -1,5 +1,5 @@
 /// Bounded OmniBuf v1 wire decoder with shared DecodeBudget, strict UTF-8 enforcement,
-/// and narrow-integer range checks.
+/// and canonical low-32-bit integer truncation matching all other OmniBuf runtimes.
 namespace omnibuf
 
 /// Stateful cursor over a borrowed `[u8]` message slice carrying a shared `DecodeBudget`.
@@ -84,9 +84,7 @@ pub fn Decoder.read_u64(mut d: Decoder, data: [u8], wt: u8) -> u64 fails { Error
 
 @inline(always)
 pub fn Decoder.read_u32(mut d: Decoder, data: [u8], wt: u8) -> u32 fails { Error } {
-    let v: u64 = d.read_u64(data, wt)?
-    if v > 4_294_967_295u64 { fail Error.IntegerOverflow }
-    v.to_u32()
+    d.read_u64(data, wt)?.to_u32()
 }
 
 @inline(always)
@@ -97,9 +95,7 @@ pub fn Decoder.read_i64(mut d: Decoder, data: [u8], wt: u8) -> i64 fails { Error
 
 @inline(always)
 pub fn Decoder.read_i32(mut d: Decoder, data: [u8], wt: u8) -> i32 fails { Error } {
-    let v: i64 = d.read_i64(data, wt)?
-    if v < -2_147_483_648i64 || v > 2_147_483_647i64 { fail Error.IntegerOverflow }
-    v.to_i32()
+    d.read_i64(data, wt)?.to_i32()
 }
 
 @inline(always)
@@ -297,7 +293,6 @@ pub fn Decoder.read_u32_array(mut d: Decoder, data: [u8], wt: u8, mut out: Vec<u
     let i: u64 = 0u64
     while i < hdr.count {
         let v: u64 = read_varint(data[0u64..hdr.end], mut d.pos)?
-        if v > 4_294_967_295u64 { fail Error.IntegerOverflow }
         out.push(v.to_u32())
         i += 1u64
     }
@@ -331,7 +326,6 @@ pub fn Decoder.read_i32_array(mut d: Decoder, data: [u8], wt: u8, mut out: Vec<i
     let i: u64 = 0u64
     while i < hdr.count {
         let v: i64 = zigzag_decode_i64(read_varint(data[0u64..hdr.end], mut d.pos)?)
-        if v < -2_147_483_648i64 || v > 2_147_483_647i64 { fail Error.IntegerOverflow }
         out.push(v.to_i32())
         i += 1u64
     }

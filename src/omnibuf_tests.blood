@@ -958,3 +958,103 @@ test "blind decode rejects unknown WireExtended while schema validator skips it"
     let map_err: Option<Error> = try { let _ = decode_blind(map_ext.view_of())?; .None } catch { e => .Some(e) }
     assert map_err == .Some(Error.UnknownExtension)
 }
+
+test "crucible regression 77933a6e61dfd1cd: canonical blind JSON float formatting in [1e-6, 1e21)" {
+    // Exact 16B payload: field_42 = Float64(9999999966445568.0), field_13 = Float32(0.0001258829)
+    let pkt: [u8; 16] = [
+        0xa6u8, 0x0au8, 0x00u8, 0x80u8, 0xe0u8, 0x36u8, 0x79u8, 0xc3u8,
+        0x41u8, 0x43u8, 0x62u8, 0x03u8, 0x6fu8, 0xffu8, 0x03u8, 0x39u8,
+    ]
+    let js = decode_blind_json(pkt)?
+    assert js == "{\"field_13\":0.0001258829,\"field_42\":9999999966445568}"
+
+    // Verify ES6 / RFC 8785 decimal vs scientific thresholds for both f64 and f32
+    let enc = Encoder.new()
+    enc.write_float64_field(1u32, 1.0)
+    enc.write_float64_field(2u32, -1.0)
+    enc.write_float64_field(3u32, 1e-6)
+    enc.write_float64_field(4u32, 1e-7)
+    enc.write_float64_field(5u32, 1e15)
+    enc.write_float64_field(6u32, 1e20)
+    enc.write_float64_field(7u32, 1e21)
+    enc.write_float64_field(8u32, -1e20)
+    enc.write_float64_field(9u32, -1e21)
+    enc.write_float32_field(10u32, 1.0f32)
+    enc.write_float32_field(11u32, 1e-6f32)
+    enc.write_float32_field(12u32, 1e-7f32)
+    enc.write_float32_field(13u32, 1e20f32)
+    enc.write_float32_field(14u32, 1e21f32)
+    let edge_js = decode_blind_json(enc.view_of())?
+    assert edge_js == "{\"field_1\":1,\"field_10\":1,\"field_11\":0.000001,\"field_12\":1e-7,\"field_13\":100000000000000000000,\"field_14\":1e+21,\"field_2\":-1,\"field_3\":0.000001,\"field_4\":1e-7,\"field_5\":1000000000000000,\"field_6\":100000000000000000000,\"field_7\":1e+21,\"field_8\":-100000000000000000000,\"field_9\":-1e+21}"
+}
+
+test "crucible regressions aae8e5a8c782a80c and bb7d0d06568e3033: 32-bit integer truncation on PeerUpdate" {
+    // 1. aae8e5a8c782a80c (20B): unknown field 469 (FLOAT64) + field 1 (asn: u32) = 0xff4101000502b602 -> 0x0502b602
+    let pkt_u32: [u8; 20] = [
+        0x66u8, 0x75u8, 0x6cu8, 0x6cu8, 0x77u8, 0x69u8, 0x64u8, 0x74u8,
+        0x68u8, 0xa5u8, 0x21u8, 0x00u8, 0x02u8, 0xb6u8, 0x02u8, 0x05u8,
+        0x00u8, 0x01u8, 0x41u8, 0xffu8,
+    ]
+    let dec1 = Decoder.new(pkt_u32, DecodeOptions.standard())?
+    let asn1: u32 = 0u32
+    while dec1.next_tag(pkt_u32)? is .Some(tag) {
+        match tag.field_num {
+            1u32 if tag.wire_type == WIRE_UINT => asn1 = dec1.read_u32(pkt_u32, tag.wire_type)?,
+            _ => dec1.skip_field(pkt_u32, tag)?,
+        }
+    }
+    assert asn1 == 84_063_746u32
+    let op = Opaque.new()
+    assert op.get_u32(pkt_u32, 1u32)? == 84_063_746u32
+
+    // 2. bb7d0d06568e3033 (39B): field 1 (asn), field 7 (tags), field 5 (rssi_dbm: i32) = ZigZag(u64::MAX) = i64::MIN -> 0i32, field 1, field 6 (cpu_load)
+    let pkt_i32: [u8; 39] = [
+        0x21u8, 0x4cu8, 0xf4u8, 0x07u8, 0x00u8, 0xfbu8, 0x11u8, 0x0au8,
+        0x05u8, 0x09u8, 0x67u8, 0x65u8, 0x01u8, 0x55u8, 0x01u8, 0xa3u8,
+        0x00u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+        0xffu8, 0x21u8, 0xfcu8, 0xf3u8, 0x07u8, 0x00u8, 0xd3u8, 0xffu8,
+        0xffu8, 0xffu8, 0x21u8, 0x54u8, 0xf2u8, 0x07u8, 0x00u8,
+    ]
+    let dec2 = Decoder.new(pkt_i32, DecodeOptions.standard())?
+    let asn2: u32 = 0u32
+    let rssi2: i32 = -1i32
+    let cpu2: f64 = 0.0
+    let tags2 = Vec.new<str>()
+    while dec2.next_tag(pkt_i32)? is .Some(tag) {
+        match tag.field_num {
+            1u32 if tag.wire_type == WIRE_UINT => asn2 = dec2.read_u32(pkt_i32, tag.wire_type)?,
+            5u32 if tag.wire_type == WIRE_SINT => rssi2 = dec2.read_i32(pkt_i32, tag.wire_type)?,
+            6u32 if tag.wire_type == WIRE_FLOAT64 => cpu2 = dec2.read_f64(pkt_i32, tag.wire_type)?,
+            7u32 if tag.wire_type == WIRE_ARRAY => dec2.read_string_array(pkt_i32, tag.wire_type, mut tags2)?,
+            _ => dec2.skip_field(pkt_i32, tag)?,
+        }
+    }
+    assert asn2 == 65_151u32
+    assert rssi2 == 0i32
+    assert tags2.len() == 2u64
+    assert cpu2.to_bits() == 0x0007_f254_21ff_ffffu64
+    assert op.get_i32(pkt_i32, 5u32)? == 0i32
+
+    // 3. Array readers also apply low-32-bit truncation for 64-bit WIRE_UINT and WIRE_SINT elements
+    let arr_enc = Encoder.new()
+    let um = arr_enc.begin_array_field(1u32, WIRE_UINT, 1u64)?
+    arr_enc.write_varint(0xFF41_0100_0502_B602u64)
+    arr_enc.end_container(um)
+    let sm = arr_enc.begin_array_field(2u32, WIRE_SINT, 2u64)?
+    arr_enc.write_varint(0xFFFF_FFFF_FFFF_FFFFu64) // ZigZag -> i64::MIN -> 0i32
+    arr_enc.write_varint(zigzag_encode_i64(4_294_967_297i64)) // 0x1_0000_0001 -> 1i32
+    arr_enc.end_container(sm)
+    let aw = arr_enc.view_of()
+    let adec = Decoder.new(aw, DecodeOptions.standard())?
+    let u32s = Vec.new<u32>()
+    let i32s = Vec.new<i32>()
+    while adec.next_tag(aw)? is .Some(tag) {
+        match tag.field_num {
+            1u32 => adec.read_u32_array(aw, tag.wire_type, mut u32s)?,
+            2u32 => adec.read_i32_array(aw, tag.wire_type, mut i32s)?,
+            _ => adec.skip_field(aw, tag)?,
+        }
+    }
+    assert u32s.len() == 1u64 && u32s[0u64] == 84_063_746u32
+    assert i32s.len() == 2u64 && i32s[0u64] == 0i32 && i32s[1u64] == 1i32
+}
